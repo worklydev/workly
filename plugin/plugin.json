@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "workly",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Workly is an HTTP task queue and scheduler. This plugin connects your agent to hosted Workly over MCP, so it can see what your queues, schedules and workflows are doing, find out why deliveries fail, and retry them once they're fixed.",
   "author": {
     "name": "Workly",

@@ -1,7 +1,7 @@
 {
   "name": "workly",
   "displayName": "Workly",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Connect to hosted Workly, the HTTP task queue and scheduler: see what queues, schedules and workflows are doing, find out why deliveries fail, and retry them once they're fixed.",
   "author": {
     "name": "Workly",
