@@ -286,12 +286,17 @@ func (d *Dispatcher) refillWait(st *queueState, now time.Time) time.Duration {
 	return st.bucket.wait(now, max(1, int(st.bucket.burst+1)/2))
 }
 
-// released is called when a delivery finishes.
+// released is called when a delivery finishes. It must not reconfigure the
+// queue's rate bucket with the stale Queue snapshot from claim time.
 func (d *Dispatcher) released(q store.Queue) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.queueState(q).inFlight--
-	d.workspaceState(q.WorkspaceID).inFlight--
+	if st, ok := d.queues[queueKey{q.WorkspaceID, q.Name}]; ok {
+		st.inFlight--
+	}
+	if ws, ok := d.workspaces[q.WorkspaceID]; ok {
+		ws.inFlight--
+	}
 }
 
 // queueState returns the queue's state with its current limits. d.mu must be

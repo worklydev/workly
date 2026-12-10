@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/worklydev/workly/internal/store"
@@ -25,7 +26,18 @@ type Notifier struct {
 	// on their way to the database with an earlier finish time. Default
 	// 15s.
 	Settle time.Duration
+
+	apMu     sync.Mutex
+	apEvents []autoPauseItem
+	apWake   chan struct{}
 }
+
+type autoPauseItem struct {
+	ev store.AutoPauseEvent
+	at time.Time
+}
+
+const maxAutoPauseQueue = 1024
 
 // lookback bounds how far back a first alert, or one after a long outage,
 // reaches.
@@ -34,8 +46,19 @@ const lookback = 24 * time.Hour
 // sendTimeout bounds each message.
 const sendTimeout = 20 * time.Second
 
-// Run checks for failures every Interval until ctx is cancelled.
+// Run checks for failures every Interval and delivers queued auto-pause alerts
+// until ctx is cancelled.
 func (n *Notifier) Run(ctx context.Context) {
+	wake := n.autoPauseWake()
+	var wg sync.WaitGroup
+	wg.Go(func() { n.runAutoPause(ctx, wake) })
+	defer func() {
+		wg.Wait()
+		n.apMu.Lock()
+		n.apEvents = nil
+		n.apMu.Unlock()
+	}()
+
 	interval := cmp.Or(n.Interval, time.Minute)
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -46,6 +69,44 @@ func (n *Notifier) Run(ctx context.Context) {
 		case <-ticker.C:
 		}
 		n.Check(ctx, time.Now())
+	}
+}
+
+func (n *Notifier) autoPauseWake() chan struct{} {
+	n.apMu.Lock()
+	defer n.apMu.Unlock()
+	if n.apWake == nil {
+		n.apWake = make(chan struct{}, 1)
+	}
+	return n.apWake
+}
+
+func (n *Notifier) runAutoPause(ctx context.Context, wake <-chan struct{}) {
+	for {
+		n.apMu.Lock()
+		var item autoPauseItem
+		hasItem := len(n.apEvents) > 0
+		if hasItem {
+			item = n.apEvents[0]
+			n.apEvents[0] = autoPauseItem{}
+			n.apEvents = n.apEvents[1:]
+			if len(n.apEvents) == 0 {
+				n.apEvents = nil
+			}
+		}
+		n.apMu.Unlock()
+		if hasItem {
+			if ctx.Err() != nil {
+				return
+			}
+			n.sendAutoPause(ctx, item.ev, item.at)
+			continue
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-wake:
+		}
 	}
 }
 
@@ -157,11 +218,23 @@ func (s *Sender) Test(ctx context.Context, workspaceName string, c store.AlertCh
 	return s.Send(ctx, c, testMessage(workspaceName, s.Links))
 }
 
-// AutoPaused sends the alert about a queue that paused itself or resumed,
-// at once rather than at the next check, and outside the cooldown: both are
-// news. It returns at once and sends in the background.
+// AutoPaused queues the alert about a queue that paused itself or resumed,
+// to be sent at once and in order by Run, outside the cooldown: both are
+// news. It returns at once without blocking the caller.
 func (n *Notifier) AutoPaused(ev store.AutoPauseEvent) {
-	go n.sendAutoPause(context.Background(), ev, time.Now())
+	n.apMu.Lock()
+	if n.apWake == nil {
+		n.apWake = make(chan struct{}, 1)
+	}
+	if len(n.apEvents) < maxAutoPauseQueue {
+		n.apEvents = append(n.apEvents, autoPauseItem{ev: ev, at: time.Now()})
+	}
+	wake := n.apWake
+	n.apMu.Unlock()
+	select {
+	case wake <- struct{}{}:
+	default:
+	}
 }
 
 func (n *Notifier) sendAutoPause(ctx context.Context, ev store.AutoPauseEvent, now time.Time) {
@@ -169,17 +242,25 @@ func (n *Notifier) sendAutoPause(ctx context.Context, ev store.AutoPauseEvent, n
 	if ev.Workspace != workspace.Default {
 		log = log.With("workspace", ev.Workspace)
 	}
-	channels, err := n.Store.ListAlertChannels(ctx, ev.Workspace)
+	dbCtx, cancelDB := context.WithTimeout(ctx, sendTimeout)
+	channels, err := n.Store.ListAlertChannels(dbCtx, ev.Workspace)
+	cancelDB()
 	if err != nil {
-		log.Warn("could not list alert channels", "err", err)
+		if ctx.Err() == nil {
+			log.Warn("could not list alert channels", "err", err)
+		}
 		return
 	}
 	if len(channels) == 0 {
 		return
 	}
-	name, err := WorkspaceName(ctx, n.Store, ev.Workspace)
+	dbCtx, cancelDB = context.WithTimeout(ctx, sendTimeout)
+	name, err := WorkspaceName(dbCtx, n.Store, ev.Workspace)
+	cancelDB()
 	if err != nil {
-		log.Warn("could not send auto-pause alert", "err", err)
+		if ctx.Err() == nil {
+			log.Warn("could not send auto-pause alert", "err", err)
+		}
 		return
 	}
 	m := autoPauseMessage(name, ev, n.Sender.Links, now)

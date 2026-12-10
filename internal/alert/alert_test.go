@@ -2,6 +2,7 @@ package alert
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -456,5 +457,92 @@ func TestSendAutoPause(t *testing.T) {
 	n.sendAutoPause(ctx, ev, time.Now())
 	if len(posted) != 1 || !strings.Contains(posted[0], "paused itself after 5 failures in a row") {
 		t.Fatalf("posted = %q", posted)
+	}
+}
+
+func TestAutoPausedOrderedAndDrainedOnStop(t *testing.T) {
+	ctx := t.Context()
+	st, err := sqlite.Open(filepath.Join(t.TempDir(), "workly.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	if err := st.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.EnsureWorkspace(ctx, workspace.Default, "default"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateAlertChannel(ctx, workspace.Default, store.AlertSlack, SlackPrefix+"services/x"); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		mu          sync.Mutex
+		posted      []string
+		firstHit    = make(chan struct{}, 1)
+		releasePost = make(chan struct{})
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct{ Text string }
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		select {
+		case firstHit <- struct{}{}:
+			<-releasePost
+		default:
+		}
+		mu.Lock()
+		posted = append(posted, body.Text)
+		mu.Unlock()
+	}))
+	defer srv.Close()
+
+	sender := NewSender(nil, "http://workly.test")
+	sender.Client.Transport = to(srv)
+	n := &Notifier{Store: st, Sender: sender, Logger: slog.New(slog.DiscardHandler), Interval: time.Hour}
+
+	runCtx, cancel := context.WithCancel(ctx)
+	runDone := make(chan struct{})
+	go func() {
+		defer close(runDone)
+		n.Run(runCtx)
+	}()
+
+	now := time.Now()
+	n.AutoPaused(store.AutoPauseEvent{Workspace: workspace.Default, Queue: "emails", Since: now, Error: "HTTP 503", Failures: 3})
+	n.AutoPaused(store.AutoPauseEvent{Workspace: workspace.Default, Queue: "emails", Resumed: true, Since: now, Error: "HTTP 503"})
+
+	select {
+	case <-firstHit:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first auto-pause alert did not start")
+	}
+	close(releasePost)
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		mu.Lock()
+		got := len(posted)
+		mu.Unlock()
+		if got == 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("got %d alerts, want 2", got)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	cancel()
+	select {
+	case <-runDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Notifier.Run did not stop cleanly")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if !strings.Contains(posted[0], "paused itself") || !strings.Contains(posted[1], "resumed") {
+		t.Fatalf("alerts arrived out of order: %q", posted)
 	}
 }

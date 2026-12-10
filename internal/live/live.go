@@ -85,7 +85,14 @@ func (h *Hub) Stopped() <-chan struct{} { return h.stopped }
 
 // Run publishes and listens for notices until ctx is done.
 func (h *Hub) Run(ctx context.Context) {
-	defer close(h.stopped)
+	// Close stopped as soon as ctx is cancelled so SSE handlers exit
+	// immediately instead of waiting on Postgres LISTEN teardown.
+	var stopOnce sync.Once
+	stop := func() { stopOnce.Do(func() { close(h.stopped) }) }
+	defer stop()
+	unreg := context.AfterFunc(ctx, stop)
+	defer unreg()
+
 	var wg sync.WaitGroup
 	wg.Go(func() { h.listen(ctx) })
 	h.publish(ctx)
@@ -106,6 +113,9 @@ func (h *Hub) publish(ctx context.Context) {
 		}
 		clear(h.changed)
 		h.mu.Unlock()
+		if len(ws) == 0 {
+			continue
+		}
 		slices.Sort(ws)
 		if err := h.store.PublishChanges(ctx, ws); err != nil && ctx.Err() == nil {
 			// Dashboards also poll, so a lost notice only delays them.

@@ -75,7 +75,10 @@ func (d *Dispatcher) autoPause(ctx context.Context, q store.Queue, claimed time.
 	if pausedHere && !paused {
 		delete(d.autoPaused, k)
 	}
-	n := 0
+	var (
+		n           int
+		ourPausedAt time.Time
+	)
 	switch {
 	case signal == signalSuccess:
 		delete(d.failures, k)
@@ -85,7 +88,8 @@ func (d *Dispatcher) autoPause(ctx context.Context, q store.Queue, claimed time.
 		n = d.failures[k]
 		if n >= q.AutoPauseAfter {
 			delete(d.failures, k)
-			d.autoPaused[k] = time.Now()
+			ourPausedAt = time.Now()
+			d.autoPaused[k] = ourPausedAt
 		}
 	}
 	d.mu.Unlock()
@@ -97,6 +101,8 @@ func (d *Dispatcher) autoPause(ctx context.Context, q store.Queue, claimed time.
 	now := time.Now()
 	switch {
 	case signal == signalSuccess && paused:
+		d.autoPauseMu.Lock()
+		defer d.autoPauseMu.Unlock()
 		cleared, err := d.store.AutoResumeQueue(ctx, q.WorkspaceID, q.Name)
 		if err != nil {
 			log.Error("could not resume auto-paused queue", "err", err)
@@ -109,12 +115,14 @@ func (d *Dispatcher) autoPause(ctx context.Context, q store.Queue, claimed time.
 		d.opts.Changed(q.WorkspaceID)
 		d.notifyAutoPause(store.AutoPauseEvent{Workspace: q.WorkspaceID, Queue: q.Name, Resumed: true, Since: cleared.Since, Error: cleared.Error})
 
-	case probe && signal != signalSuccess:
+	case probe && signal != signalSuccess && r.outcome != store.OutcomeLost:
 		failed := 1
 		if q.AutoPaused != nil {
 			failed = q.AutoPaused.Probes + 1
 		}
 		next := now.Add(probeDelay(failed, d.opts.FirstProbeDelay, d.opts.MaxProbeDelay))
+		d.autoPauseMu.Lock()
+		defer d.autoPauseMu.Unlock()
 		if err := d.store.ProbeFailed(ctx, q.WorkspaceID, q.Name, r.err, next); err != nil {
 			log.Error("could not record failed probe", "err", err)
 			return
@@ -123,10 +131,23 @@ func (d *Dispatcher) autoPause(ctx context.Context, q store.Queue, claimed time.
 		d.opts.Changed(q.WorkspaceID)
 
 	case n >= q.AutoPauseAfter && n > 0:
+		d.autoPauseMu.Lock()
+		defer d.autoPauseMu.Unlock()
+		// Re-check under d.mu after acquiring autoPauseMu: if a concurrent
+		// delivery succeeded before we wrote the pause, skip pausing so the
+		// queue cannot end up stuck paused after that success already ran.
+		d.mu.Lock()
+		stillPaused := d.autoPaused[k].Equal(ourPausedAt)
+		d.mu.Unlock()
+		if !stillPaused {
+			return
+		}
 		ok, err := d.store.AutoPauseQueue(ctx, q.WorkspaceID, q.Name, r.err, now, now.Add(probeDelay(0, d.opts.FirstProbeDelay, d.opts.MaxProbeDelay)))
 		if err != nil || !ok {
 			d.mu.Lock()
-			delete(d.autoPaused, k)
+			if d.autoPaused[k].Equal(ourPausedAt) {
+				delete(d.autoPaused, k)
+			}
 			d.mu.Unlock()
 			if err != nil {
 				log.Error("could not auto-pause queue", "err", err)

@@ -723,15 +723,17 @@ func (s *Store) ExpiredRunLeases(ctx context.Context, now time.Time, limit int) 
 
 func (s *Store) DeleteFinishedRuns(ctx context.Context, sw store.Sweep, limit int) (int, error) {
 	// Each schedule's latest run is kept, so a monthly schedule still shows
-	// how it last went after a week's retention. Attempts go by cascade.
+	// how it last went after a week's retention. Attempts go by cascade. The
+	// outer finished_at and lease guards prevent Postgres READ COMMITTED from
+	// deleting a run retried after the subquery ran.
 	where, args := s.sweepWhere("r.", sw)
-	res, err := s.exec(ctx, s.db, `DELETE FROM runs WHERE id IN (
+	res, err := s.exec(ctx, s.db, `DELETE FROM runs WHERE finished_at < ? AND lease_expires_at IS NULL AND id IN (
 			SELECT r.id FROM runs r
 			WHERE `+where+` AND r.lease_expires_at IS NULL
 				AND r.id <> (SELECT max(l.id) FROM runs l
 					WHERE l.workspace_id = r.workspace_id AND l.schedule = r.schedule)
 			ORDER BY r.finished_at LIMIT ?
-		)`, append(args, limit)...)
+		)`, append(append([]any{s.ts(sw.Before)}, args...), limit)...)
 	if err != nil {
 		return 0, err
 	}

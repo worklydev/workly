@@ -125,6 +125,9 @@ type Dispatcher struct {
 	// deliveries already under way still say they aren't (see autoPause).
 	failures   map[queueKey]int
 	autoPaused map[queueKey]time.Time
+	// autoPauseMu serializes the rare auto-pause/resume/probe-fail database
+	// transitions so a pause and concurrent success cannot reorder.
+	autoPauseMu sync.Mutex
 	// round rotates which workspace, and which of its queues, is served
 	// first. Only lead uses it.
 	round int
@@ -136,6 +139,8 @@ const (
 	// sweepBatch is how many finished tasks one sweep statement deletes, to
 	// keep transactions short.
 	sweepBatch = 1000
+	// autoPauseTimeout bounds auto-pause database updates during shutdown.
+	autoPauseTimeout = 10 * time.Second
 )
 
 func New(opts Options) *Dispatcher {
@@ -253,37 +258,19 @@ func (d *Dispatcher) Run(ctx context.Context) error {
 // lead dispatches until ctx is cancelled or leadership is lost.
 func (d *Dispatcher) lead(ctx context.Context, leader store.Leader) {
 	d.log.Info("dispatcher is leader")
-	d.leading.Store(true)
-	d.metrics.IsLeader.Set(1)
+
+	// Teardown order (defers run LIFO):
+	// 1. Mark not-leader and cancel leadCtx so background leader loops
+	//    (alerts, sweepers, expirer, schedules) stop immediately.
+	// 2. Wait for background leader loops to exit.
+	// 3. Drain in-flight deliveries up to ShutdownTimeout, then interrupt.
+	// 4. Flush and stop the result writer, and clear per-leadership state.
 	defer func() {
-		d.leading.Store(false)
-		d.metrics.IsLeader.Set(0)
+		d.mu.Lock()
+		clear(d.failures)
+		clear(d.autoPaused)
+		d.mu.Unlock()
 	}()
-
-	if d.opts.Retention > 0 || d.opts.RunRetention > 0 || d.opts.WorkspaceRetention != nil {
-		sweepCtx, stopSweep := context.WithCancel(ctx)
-		var sweeper sync.WaitGroup
-		sweeper.Go(func() { d.sweep(sweepCtx) })
-		defer sweeper.Wait()
-		defer stopSweep()
-	}
-
-	expireCtx, stopExpiring := context.WithCancel(ctx)
-	var expirer sync.WaitGroup
-	expirer.Go(func() { d.expireWorkflowRuns(expireCtx) })
-	defer expirer.Wait()
-	defer stopExpiring()
-
-	if d.opts.Alerts != nil {
-		alertsCtx, stopAlerts := context.WithCancel(ctx)
-		var alerts sync.WaitGroup
-		alerts.Go(func() { d.opts.Alerts.Run(alertsCtx) })
-		defer alerts.Wait()
-		defer stopAlerts()
-	}
-
-	// Deliveries outlive ctx so shutdown can drain them, and their results
-	// are written after.
 	d.results = startResultWriter(d.store)
 	defer d.results.stop()
 	deliverCtx, interrupt := context.WithCancel(context.WithoutCancel(ctx))
@@ -291,17 +278,46 @@ func (d *Dispatcher) lead(ctx context.Context, leader store.Leader) {
 	var wg sync.WaitGroup
 	defer d.drain(&wg, interrupt)
 
+	leadCtx, stopLeading := context.WithCancel(ctx)
+	var background sync.WaitGroup
+	defer background.Wait()
+	defer stopLeading()
+
+	d.leading.Store(true)
+	d.metrics.IsLeader.Set(1)
+	defer func() {
+		d.leading.Store(false)
+		d.metrics.IsLeader.Set(0)
+	}()
+
+	// Clear leader state and cancel leadCtx as soon as leadership is lost,
+	// aborting in-progress leader-only DB calls and background loops before
+	// drain() runs.
+	background.Go(func() {
+		select {
+		case <-leadCtx.Done():
+		case <-leader.Lost():
+			d.leading.Store(false)
+			d.metrics.IsLeader.Set(0)
+			stopLeading()
+		}
+	})
+
+	if d.opts.Retention > 0 || d.opts.RunRetention > 0 || d.opts.WorkspaceRetention != nil {
+		background.Go(func() { d.sweep(leadCtx) })
+	}
+	background.Go(func() { d.expireWorkflowRuns(leadCtx) })
+	if d.opts.Alerts != nil {
+		background.Go(func() { d.opts.Alerts.Run(leadCtx) })
+	}
+
 	// The schedule loop runs alongside, until this loop returns. Each loop
 	// gets every wake-up.
-	loopCtx, stopLoops := context.WithCancel(ctx)
-	var loops sync.WaitGroup
-	defer loops.Wait()
-	defer stopLoops()
 	wake, scheduleWake := make(chan struct{}, 1), make(chan struct{}, 1)
-	loops.Go(func() {
+	background.Go(func() {
 		for {
 			select {
-			case <-loopCtx.Done():
+			case <-leadCtx.Done():
 				return
 			case <-leader.Wake():
 				for _, c := range []chan struct{}{wake, scheduleWake} {
@@ -313,7 +329,7 @@ func (d *Dispatcher) lead(ctx context.Context, leader store.Leader) {
 			}
 		}
 	})
-	loops.Go(func() { d.runSchedules(loopCtx, deliverCtx, &wg, scheduleWake) })
+	background.Go(func() { d.runSchedules(leadCtx, deliverCtx, &wg, scheduleWake) })
 
 	// done is signalled when a delivery finishes and frees a slot.
 	done := make(chan struct{}, 1)
@@ -325,17 +341,22 @@ func (d *Dispatcher) lead(ctx context.Context, leader store.Leader) {
 		case <-leader.Lost():
 			d.log.Warn("dispatcher lost leadership")
 			return
+		case <-leadCtx.Done():
+			if ctx.Err() == nil {
+				d.log.Warn("dispatcher lost leadership")
+			}
+			return
 		default:
 		}
 
 		if time.Since(lastReap) >= d.opts.ReapInterval {
-			d.reap(ctx)
+			d.reap(leadCtx)
 			d.pruneQueues(time.Now())
 			lastReap = time.Now()
 		}
 
-		more, wait, err := d.dispatch(ctx, deliverCtx, &wg, done)
-		if err != nil && ctx.Err() == nil {
+		more, wait, err := d.dispatch(leadCtx, deliverCtx, &wg, done)
+		if err != nil && leadCtx.Err() == nil {
 			d.log.Warn("dispatch failed", "err", err)
 		}
 		if more && d.free() > 0 {
@@ -346,13 +367,12 @@ func (d *Dispatcher) lead(ctx context.Context, leader store.Leader) {
 		// has tokens, a task is enqueued, or a delivery frees a slot.
 		wait = min(cmp.Or(wait, d.opts.PollInterval), d.opts.PollInterval)
 		now := time.Now()
-		if next, ok, err := d.store.NextRunAt(ctx, now); err == nil && ok {
+		if next, ok, err := d.store.NextRunAt(leadCtx, now); err == nil && ok {
 			wait = min(wait, next.Sub(now))
 		}
 		timer := time.NewTimer(wait)
 		select {
-		case <-ctx.Done():
-		case <-leader.Lost():
+		case <-leadCtx.Done():
 		case <-wake:
 		case <-done:
 		case <-timer.C:
@@ -498,15 +518,22 @@ func (d *Dispatcher) dispatch(ctx, deliverCtx context.Context, wg *sync.WaitGrou
 // deliver delivers task t of queue q, as listed at claimed.
 func (d *Dispatcher) deliver(ctx context.Context, q store.Queue, claimed time.Time, t store.Task, probe bool) {
 	r := d.deliverer.deliver(ctx, t, t.EffectiveTimeout(q.QueueConfig))
-	d.finish(q, t, decide(q.QueueConfig, t, r, rand.Float64))
+	if err := d.finish(q, t, decide(q.QueueConfig, t, r, rand.Float64)); errors.Is(err, store.ErrLeaseLost) {
+		// Stale delivery whose lease was already reaped: do not alter
+		// auto-pause state or double-meter an execution.
+		return
+	}
 	// After the result is written, so a resumed queue's backlog starts
-	// behind this task rather than racing it.
-	d.autoPause(context.WithoutCancel(ctx), q, claimed, r, probe)
-	d.executed(ctx, t.WorkspaceID, taskKind(t), t.AttemptsSinceReplay())
+	// behind this task rather than racing it. Bounded so a stalled DB never
+	// hangs drain() during shutdown or failover.
+	postCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), autoPauseTimeout)
+	defer cancel()
+	d.autoPause(postCtx, q, claimed, r, probe)
+	d.executed(postCtx, t.WorkspaceID, taskKind(t), t.AttemptsSinceReplay())
 }
 
 // finish records the attempt and logs it: one line per attempt.
-func (d *Dispatcher) finish(q store.Queue, t store.Task, ar store.AttemptResult) {
+func (d *Dispatcher) finish(q store.Queue, t store.Task, ar store.AttemptResult) error {
 	state, err := d.results.finish(store.FinishedAttempt{Workspace: t.WorkspaceID, AttemptResult: ar})
 	if err != nil {
 		state = ar.NextState
@@ -533,6 +560,7 @@ func (d *Dispatcher) finish(q store.Queue, t store.Task, ar store.AttemptResult)
 	default:
 		d.log.Info("task attempt", attrs...)
 	}
+	return err
 }
 
 // attemptAttrs are the log attributes of an attempt of the task or run that

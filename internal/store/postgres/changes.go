@@ -47,7 +47,7 @@ func (s *Store) ListenChanges(ctx context.Context, ready func(), fn func([]works
 		return err
 	}
 	conn := pooled.Hijack()
-	defer conn.Close(context.Background())
+	defer closeConn(conn)
 
 	var schema string
 	if err := conn.QueryRow(ctx, `SELECT current_schema()`).Scan(&schema); err != nil {
