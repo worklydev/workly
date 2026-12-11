@@ -166,8 +166,21 @@ func (s *Store) CloseGroup(ctx context.Context, ws workspace.ID, id string) (sto
 // finishes the workflow steps waiting for it. It reports whether it
 // enqueued any task.
 func (s *Store) completeGroup(ctx context.Context, tx *sql.Tx, g *store.Group, now time.Time) (bool, error) {
+	enqueued, events, err := s.completeGroupRow(ctx, tx, g, now)
+	if err != nil {
+		return false, err
+	}
+	stepEnq, err := s.advanceSteps(ctx, tx, events)
+	return enqueued || stepEnq, err
+}
+
+// completeGroupRow marks g finished, enqueues its callback, and collects the
+// workflow step events waiting for it without locking any workflow runs yet.
+// Separating group completion from advanceSteps lets multi-group transactions
+// acquire all group locks in ID order before acquiring any run locks.
+func (s *Store) completeGroupRow(ctx context.Context, tx *sql.Tx, g *store.Group, now time.Time) (bool, []stepEvent, error) {
 	if g.Status != store.GroupRunning || g.Remaining() > 0 {
-		return false, nil
+		return false, nil, nil
 	}
 	status := store.GroupFailed
 	if g.Succeeded == g.Total {
@@ -176,27 +189,25 @@ func (s *Store) completeGroup(ctx context.Context, tx *sql.Tx, g *store.Group, n
 	res, err := s.exec(ctx, tx, `UPDATE task_groups SET status = ?, finished_at = ?
 		WHERE id = ? AND status = ?`, status, s.ts(now), g.ID, store.GroupRunning)
 	if err != nil {
-		return false, err
+		return false, nil, err
 	}
 	if n, err := res.RowsAffected(); err != nil || n == 0 {
-		return false, err
+		return false, nil, err
 	}
 	g.Status, g.FinishedAt = status, &now
-	// Workflow steps waiting for the group, and its callback, are separate
-	// consumers of it completing: neither depends on the other.
-	enqueued, err := s.groupSteps(ctx, tx, *g)
+	events, err := s.groupStepEvents(ctx, tx, *g)
 	if err != nil || g.OnComplete == nil {
-		return enqueued, err
+		return false, events, err
 	}
 	// The group's ID as idempotency key is a second guard against a
 	// duplicate callback.
 	cbID, err := s.enqueueCallback(ctx, tx, g.WorkspaceID, *g.OnComplete, g.CallbackBody(), g.ID, now)
 	if err != nil {
-		return false, err
+		return false, nil, err
 	}
 	g.CallbackTaskID = cbID
 	_, err = s.exec(ctx, tx, `UPDATE task_groups SET callback_task_id = ? WHERE id = ?`, cbID, g.ID)
-	return err == nil, err
+	return err == nil, events, err
 }
 
 func (s *Store) DeleteFinishedGroups(ctx context.Context, sw store.Sweep, limit int) (int, error) {
@@ -281,12 +292,19 @@ func (c groupCounts) remove(groupID string, state store.TaskState, n int) {
 	}
 }
 
-// apply updates the counts of the groups still open or running, completes
-// those that are done, and reports whether any callback was enqueued.
-// Groups are updated in ID order, so concurrent transactions lock them in
-// the same order.
+// applyGroupCounts updates the counts of the groups still open or running,
+// completes those that are done, advances any waiting workflow steps, and
+// reports whether any task or callback was enqueued.
 func (s *Store) applyGroupCounts(ctx context.Context, tx *sql.Tx, c groupCounts) (bool, error) {
+	return s.finishGroupsAndSteps(ctx, tx, c, nil)
+}
+
+// applyGroupCountsOnly updates all affected groups in ID order and completes
+// ready ones, returning their waiting workflow step events without locking any
+// workflow runs yet.
+func (s *Store) applyGroupCountsOnly(ctx context.Context, tx *sql.Tx, c groupCounts) (bool, []stepEvent, error) {
 	callbacks := false
+	var events []stepEvent
 	// Stored to the millisecond, so the group returned matches the stored one.
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	for _, groupID := range sortedKeys(c) {
@@ -303,15 +321,16 @@ func (s *Store) applyGroupCounts(ctx context.Context, tx *sql.Tx, c groupCounts)
 			continue // completed (counts are frozen) or deleted
 		}
 		if err != nil {
-			return false, err
+			return false, nil, err
 		}
-		cb, err := s.completeGroup(ctx, tx, &g, now)
+		cb, ge, err := s.completeGroupRow(ctx, tx, &g, now)
 		if err != nil {
-			return false, err
+			return false, nil, err
 		}
 		callbacks = callbacks || cb
+		events = append(events, ge...)
 	}
-	return callbacks, nil
+	return callbacks, events, nil
 }
 
 func sortedKeys[V any](m map[string]V) []string {

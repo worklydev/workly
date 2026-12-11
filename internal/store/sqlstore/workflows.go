@@ -57,25 +57,37 @@ func (s *Store) PutWorkflow(ctx context.Context, ws workspace.ID, name string, c
 	err = s.inTx(ctx, func(tx *sql.Tx) error {
 		now := s.ts(time.Now())
 		old, err := s.getWorkflow(ctx, tx, ws, name, true)
-		switch {
-		case errors.Is(err, store.ErrNotFound):
-			created = true
-			_, err = s.exec(ctx, tx, `INSERT INTO workflows (`+workflowColumns+`) VALUES (?, ?, ?, 1, ?, ?)`,
+		if errors.Is(err, store.ErrNotFound) {
+			res, err := s.exec(ctx, tx, `INSERT INTO workflows (`+workflowColumns+`) VALUES (?, ?, ?, 1, ?, ?)
+				ON CONFLICT (workspace_id, name) DO NOTHING`,
 				ws, name, string(b), now, now)
-		case err != nil:
-			return err
-		default:
-			// Compared as Go marshals them, since Postgres reformats JSONB.
-			// Only a changed definition is a new version.
-			prev, _ := json.Marshal(old.WorkflowConfig)
-			version := old.Version
-			if !bytes.Equal(prev, b) {
-				version++
+			if err != nil {
+				return err
 			}
-			_, err = s.exec(ctx, tx, `UPDATE workflows SET config = ?, version = ?, updated_at = ?
-				WHERE workspace_id = ? AND name = ?`, string(b), version, now, ws, name)
+			if n, err := res.RowsAffected(); err != nil {
+				return err
+			} else if n == 1 {
+				created = true
+				w, err = s.getWorkflow(ctx, tx, ws, name, false)
+				return err
+			}
+			// A concurrent PutWorkflow created it first; lock and update it.
+			old, err = s.getWorkflow(ctx, tx, ws, name, true)
+			if err != nil {
+				return err
+			}
+		} else if err != nil {
+			return err
 		}
-		if err != nil {
+		// Compared as Go marshals them, since Postgres reformats JSONB.
+		// Only a changed definition is a new version.
+		prev, _ := json.Marshal(old.WorkflowConfig)
+		version := old.Version
+		if !bytes.Equal(prev, b) {
+			version++
+		}
+		if _, err := s.exec(ctx, tx, `UPDATE workflows SET config = ?, version = ?, updated_at = ?
+			WHERE workspace_id = ? AND name = ?`, string(b), version, now, ws, name); err != nil {
 			return err
 		}
 		w, err = s.getWorkflow(ctx, tx, ws, name, false)
@@ -404,120 +416,142 @@ func (s *Store) CancelWorkflowRun(ctx context.Context, ws workspace.ID, id strin
 	return s.GetWorkflowRun(ctx, ws, id)
 }
 
+// errRetryWorkflowLock signals RetryWorkflowRun to release its locks and
+// re-read step wait targets when a concurrent finish attached a new group
+// between the unlocked read and lockRun.
+var errRetryWorkflowLock = errors.New("retry workflow lock order")
+
 func (s *Store) RetryWorkflowRun(ctx context.Context, ws workspace.ID, id string, now time.Time) (store.WorkflowRun, error) {
 	now = now.UTC().Truncate(time.Millisecond)
 	enqueued := false
-	err := s.inTx(ctx, func(tx *sql.Tx) error {
-		r, err := s.getWorkflowRunRow(ctx, tx, ws, id)
-		if err != nil {
-			return err
-		}
-		steps, err := s.listSteps(ctx, tx, id)
-		if err != nil {
-			return err
-		}
-		// The groups steps were waiting for are locked first, in ID order, as
-		// completeGroup holds a group when it reaches the run: lock order is
-		// group, run, step.
-		var groupIDs []string
-		for _, st := range steps {
-			if st.WaitType == "group" && st.Status != store.StepSucceeded && !slices.Contains(groupIDs, st.WaitID) {
-				groupIDs = append(groupIDs, st.WaitID)
-			}
-		}
-		slices.Sort(groupIDs)
-		groups := map[string]store.Group{}
-		for _, gid := range groupIDs {
-			g, err := scanGroup(s.queryRow(ctx, tx, `UPDATE task_groups SET status = status
-				WHERE workspace_id = ? AND id = ? RETURNING `+groupColumns, ws, gid))
-			if errors.Is(err, sql.ErrNoRows) {
-				continue // swept: its step runs again
-			}
+	var err error
+	for range 4 {
+		enqueued = false
+		err = s.inTx(ctx, func(tx *sql.Tx) error {
+			r, err := s.getWorkflowRunRow(ctx, tx, ws, id)
 			if err != nil {
 				return err
 			}
-			groups[gid] = g
-		}
-		if r, err = s.lockRun(ctx, tx, ws, id); err != nil {
-			return err
-		}
-		if r.Status != store.WorkflowFailed && r.Status != store.WorkflowCancelled {
-			return store.ErrInvalidState
-		}
-		if steps, err = s.listSteps(ctx, tx, id); err != nil {
-			return err
-		}
-		r.Attempt++
-		r.Status, r.Error, r.FinishedAt, r.RetriedAt = store.WorkflowRunning, "", nil, &now
-		r.DeadlineAt = now.Add(r.Config.EffectiveMaxDuration())
-		if _, err := s.exec(ctx, tx, `UPDATE workflow_runs SET status = ?, error = NULL, finished_at = NULL,
-				attempt = ?, retried_at = ?, deadline_at = ? WHERE id = ?`,
-			r.Status, r.Attempt, s.ts(now), s.ts(r.DeadlineAt), r.ID); err != nil {
-			return err
-		}
-
-		status := map[string]store.StepStatus{}
-		for i, st := range steps {
-			next := st.Status
-			switch st.Status {
-			case store.StepSucceeded, store.StepPending, store.StepWaiting:
-				// Done, or a request still in flight from before the run
-				// stopped, which now advances the run again.
-			case store.StepFailed, store.StepSkipped, store.StepBlocked:
-				next = store.StepBlocked
-				if g, ok := groups[st.WaitID]; ok && st.WaitType == "group" && g.Status != store.GroupFailed {
-					// Its request succeeded and handed over to a group that
-					// didn't fail: the step follows the group.
-					next = store.StepWaiting
-					if g.Status == store.GroupSucceeded {
-						next = store.StepSucceeded
-					}
-				}
-				if err := s.reopenStep(ctx, tx, st, next, now); err != nil {
-					return err
+			steps, err := s.listSteps(ctx, tx, id)
+			if err != nil {
+				return err
+			}
+			// The groups steps were waiting for are locked first, in ID order, as
+			// completeGroup holds a group when it reaches the run: lock order is
+			// group, run, step.
+			var groupIDs []string
+			checkedGroups := map[string]bool{}
+			for _, st := range steps {
+				if st.WaitType == "group" && st.Status != store.StepSucceeded && !checkedGroups[st.WaitID] {
+					checkedGroups[st.WaitID] = true
+					groupIDs = append(groupIDs, st.WaitID)
 				}
 			}
-			steps[i].Status, status[st.Name] = next, next
-		}
-
-		// Steps whose dependencies have all succeeded start, as at the start
-		// of a run. A step that just succeeded through its group may have
-		// readied others, so this goes round in definition order until
-		// nothing more starts; each pass starts at least one step or ends.
-		for started := true; started && r.Status == store.WorkflowRunning; {
-			started = false
-			for i, st := range steps {
-				if st.Status != store.StepBlocked {
-					continue
+			slices.Sort(groupIDs)
+			groups := map[string]store.Group{}
+			for _, gid := range groupIDs {
+				g, err := scanGroup(s.queryRow(ctx, tx, `UPDATE task_groups SET status = status
+					WHERE workspace_id = ? AND id = ? RETURNING `+groupColumns, ws, gid))
+				if errors.Is(err, sql.ErrNoRows) {
+					continue // swept: its step runs again
 				}
-				ready := true
-				for _, dep := range st.DependsOn {
-					ready = ready && status[dep] == store.StepSucceeded
-				}
-				if !ready {
-					continue
-				}
-				e, err := s.startStep(ctx, tx, &r, st, now)
 				if err != nil {
 					return err
 				}
-				enqueued = enqueued || e
-				steps[i].Status, status[st.Name], started = store.StepPending, store.StepPending, true
-				if r.Status.Finished() {
+				groups[gid] = g
+			}
+			if r, err = s.lockRun(ctx, tx, ws, id); err != nil {
+				return err
+			}
+			if r.Status != store.WorkflowFailed && r.Status != store.WorkflowCancelled {
+				return store.ErrInvalidState
+			}
+			if steps, err = s.listSteps(ctx, tx, id); err != nil {
+				return err
+			}
+			// If an in-flight step finished with Workly-Wait-For after our
+			// unlocked read, restart the transaction so its group is locked
+			// before the run.
+			for _, st := range steps {
+				if st.WaitType == "group" && st.Status != store.StepSucceeded && !checkedGroups[st.WaitID] {
+					return errRetryWorkflowLock
+				}
+			}
+			r.Attempt++
+			r.Status, r.Error, r.FinishedAt, r.RetriedAt = store.WorkflowRunning, "", nil, &now
+			r.DeadlineAt = now.Add(r.Config.EffectiveMaxDuration())
+			if _, err := s.exec(ctx, tx, `UPDATE workflow_runs SET status = ?, error = NULL, finished_at = NULL,
+					attempt = ?, retried_at = ?, deadline_at = ? WHERE id = ?`,
+				r.Status, r.Attempt, s.ts(now), s.ts(r.DeadlineAt), r.ID); err != nil {
+				return err
+			}
+
+			status := map[string]store.StepStatus{}
+			for i, st := range steps {
+				next := st.Status
+				switch st.Status {
+				case store.StepSucceeded, store.StepPending, store.StepWaiting:
+					// Done, or a request still in flight from before the run
+					// stopped, which now advances the run again.
+				case store.StepFailed, store.StepSkipped, store.StepBlocked:
+					next = store.StepBlocked
+					if g, ok := groups[st.WaitID]; ok && st.WaitType == "group" && g.Status != store.GroupFailed {
+						// Its request succeeded and handed over to a group that
+						// didn't fail: the step follows the group.
+						next = store.StepWaiting
+						if g.Status == store.GroupSucceeded {
+							next = store.StepSucceeded
+						}
+					}
+					if err := s.reopenStep(ctx, tx, st, next, now); err != nil {
+						return err
+					}
+				}
+				steps[i].Status, status[st.Name] = next, next
+			}
+
+			// Steps whose dependencies have all succeeded start, as at the start
+			// of a run. A step that just succeeded through its group may have
+			// readied others, so this goes round in definition order until
+			// nothing more starts; each pass starts at least one step or ends.
+			for started := true; started && r.Status == store.WorkflowRunning; {
+				started = false
+				for i, st := range steps {
+					if st.Status != store.StepBlocked {
+						continue
+					}
+					ready := true
+					for _, dep := range st.DependsOn {
+						ready = ready && status[dep] == store.StepSucceeded
+					}
+					if !ready {
+						continue
+					}
+					e, err := s.startStep(ctx, tx, &r, st, now)
+					if err != nil {
+						return err
+					}
+					enqueued = enqueued || e
+					steps[i].Status, status[st.Name], started = store.StepPending, store.StepPending, true
+					if r.Status.Finished() {
+						return nil
+					}
+				}
+			}
+			for _, v := range status {
+				if v != store.StepSucceeded {
 					return nil
 				}
 			}
+			// Every step left was waiting for a group that has since succeeded.
+			_, err = s.exec(ctx, tx, `UPDATE workflow_runs SET status = ?, finished_at = ? WHERE id = ?`,
+				store.WorkflowSucceeded, s.ts(now), r.ID)
+			return err
+		})
+		if !errors.Is(err, errRetryWorkflowLock) {
+			break
 		}
-		for _, v := range status {
-			if v != store.StepSucceeded {
-				return nil
-			}
-		}
-		// Every step left was waiting for a group that has since succeeded.
-		_, err = s.exec(ctx, tx, `UPDATE workflow_runs SET status = ?, finished_at = ? WHERE id = ?`,
-			store.WorkflowSucceeded, s.ts(now), r.ID)
-		return err
-	})
+	}
 	if err != nil {
 		return store.WorkflowRun{}, err
 	}
@@ -584,19 +618,29 @@ func (s *Store) ExpireWorkflowRuns(ctx context.Context, now time.Time, limit int
 	}
 	n := 0
 	for _, k := range due {
+		expired := false
 		err := s.inTx(ctx, func(tx *sql.Tx) error {
 			r, err := s.lockRun(ctx, tx, k.ws, k.id)
-			if err != nil || r.Status != store.WorkflowRunning {
+			if errors.Is(err, store.ErrNotFound) {
+				return nil // workspace or run was deleted
+			}
+			if err != nil || r.Status != store.WorkflowRunning || !r.DeadlineAt.Before(now) {
 				return err
 			}
-			now := now.UTC().Truncate(time.Millisecond)
+			fin := now.UTC().Truncate(time.Millisecond)
 			reason := "run exceeded its max_duration of " + r.Config.EffectiveMaxDuration().String()
-			n++
 			// A waiting step is what it timed out on.
-			return s.stopRun(ctx, tx, &r, store.WorkflowFailed, reason, store.StepFailed, now)
+			if err := s.stopRun(ctx, tx, &r, store.WorkflowFailed, reason, store.StepFailed, fin); err != nil {
+				return err
+			}
+			expired = true
+			return nil
 		})
 		if err != nil {
 			return n, err
+		}
+		if expired {
+			n++
 		}
 	}
 	return n, nil
@@ -604,15 +648,17 @@ func (s *Store) ExpireWorkflowRuns(ctx context.Context, now time.Time, limit int
 
 func (s *Store) DeleteFinishedWorkflowRuns(ctx context.Context, sw store.Sweep, limit int) (int, error) {
 	// Each workflow's latest run is kept, as each schedule's is. Steps go by
-	// cascade; their tasks age out with the tasks.
+	// cascade; their tasks age out with the tasks. The outer finished_at guard
+	// prevents Postgres READ COMMITTED from deleting a run retried after the
+	// subquery ran.
 	where, args := s.sweepWhere("r.", sw)
-	res, err := s.exec(ctx, s.db, `DELETE FROM workflow_runs WHERE id IN (
+	res, err := s.exec(ctx, s.db, `DELETE FROM workflow_runs WHERE finished_at < ? AND id IN (
 			SELECT r.id FROM workflow_runs r
 			WHERE `+where+`
 				AND r.id <> (SELECT max(l.id) FROM workflow_runs l
 					WHERE l.workspace_id = r.workspace_id AND l.workflow = r.workflow)
 			ORDER BY r.finished_at LIMIT ?
-		)`, append(args, limit)...)
+		)`, append(append([]any{s.ts(sw.Before)}, args...), limit)...)
 	if err != nil {
 		return 0, err
 	}
@@ -744,7 +790,8 @@ func (s *Store) startStep(ctx context.Context, tx *sql.Tx, r *store.WorkflowRun,
 
 // replayStepTask makes a finished step task pending again, as RetryTask
 // does, with its request as of the run's new attempt. It reports false if
-// the task no longer exists.
+// the task no longer exists (swept), and store.ErrInvalidState if it still
+// holds an active lease (e.g. cancelled mid-attempt while still in flight).
 func (s *Store) replayStepTask(ctx context.Context, tx *sql.Tx, ws workspace.ID, taskID string,
 	headers map[string]string, body []byte, now time.Time) (bool, error) {
 	h, err := marshalHeaders(headers)
@@ -753,13 +800,24 @@ func (s *Store) replayStepTask(ctx context.Context, tx *sql.Tx, ws workspace.ID,
 	}
 	res, err := s.exec(ctx, tx, `UPDATE tasks SET replayed_attempts = attempt_count, state = 'pending',
 			run_at = ?, finished_at = NULL, updated_at = ?, retried_at = ?, headers = ?, body = ?
-		WHERE workspace_id = ? AND id = ? AND state IN ('succeeded', 'failed', 'cancelled')`,
+		WHERE workspace_id = ? AND id = ? AND state IN ('succeeded', 'failed', 'cancelled') AND lease_expires_at IS NULL`,
 		s.ts(now), s.ts(now), s.ts(now), h, body, ws, taskID)
 	if err != nil {
 		return false, err
 	}
 	n, err := res.RowsAffected()
-	return n > 0, err
+	if err != nil || n > 0 {
+		return n > 0, err
+	}
+	var exists int
+	err = s.queryRow(ctx, tx, `SELECT 1 FROM tasks WHERE workspace_id = ? AND id = ?`, ws, taskID).Scan(&exists)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return false, store.ErrInvalidState
 }
 
 func inputOrNull(in json.RawMessage) json.RawMessage {
@@ -815,10 +873,11 @@ func (s *Store) stopRun(ctx context.Context, tx *sql.Tx, r *store.WorkflowRun, s
 		return err
 	}
 	// Step tasks have no group or callback, so cancelling them needs none
-	// of CancelTask's bookkeeping.
+	// of CancelTask's bookkeeping. Targeting task_id directly avoids scanning
+	// unrelated pending tasks while holding the run lock.
 	rows, err := s.query(ctx, tx, `UPDATE tasks SET state = 'cancelled', finished_at = ?, updated_at = ?
-		WHERE workspace_id = ? AND state = 'pending' AND workflow_step_id IN (
-			SELECT id FROM workflow_steps WHERE run_id = ? AND status = ?)
+		WHERE workspace_id = ? AND state = 'pending' AND id IN (
+			SELECT task_id FROM workflow_steps WHERE run_id = ? AND status = ? AND task_id IS NOT NULL)
 		RETURNING workflow_step_id`, s.ts(now), s.ts(now), r.WorkspaceID, r.ID, store.StepPending)
 	if err != nil {
 		return err
@@ -853,22 +912,202 @@ func (s *Store) stopRun(ctx context.Context, tx *sql.Tx, r *store.WorkflowRun, s
 // completing.
 type stepEvent struct {
 	stepID string
+	runID  string
+	ws     workspace.ID
 	// state is the task's (or for a group, succeeded or failed).
 	state  store.TaskState
 	reason string
 	// waitFor is the Workly-Wait-For header of a succeeded task's response.
 	waitFor string
+	// wait holds the pre-locked wait target when resolved in lock order before
+	// any workflow_runs row is locked.
+	wait *waitTarget
 	// group is set for a group completing, which only a waiting step
 	// expects.
 	group bool
 }
 
+// finishGroupsAndSteps applies group count deltas, locks any Workly-Wait-For
+// target groups in one sorted-groupID pass, and then advances all resulting
+// workflow steps in sorted (runID, stepID) order. This enforces the strict
+// group -> run -> step lock order across batched completions.
+func (s *Store) finishGroupsAndSteps(ctx context.Context, tx *sql.Tx, counts groupCounts, events []stepEvent) (bool, error) {
+	resolved, err := s.resolveStepEvents(ctx, tx, events)
+	if err != nil {
+		return false, err
+	}
+	type waitKey struct {
+		ws      workspace.ID
+		groupID string
+	}
+	waitByGroup := map[string][]workspace.ID{}
+	waitKeyForEvent := make([]*waitKey, len(resolved))
+	for i := range resolved {
+		e := &resolved[i]
+		if e.group || e.state != store.TaskSucceeded || e.waitFor == "" {
+			continue
+		}
+		_, gid, err := parseWaitFor(e.waitFor)
+		if err != nil {
+			wt := waitTarget{invalid: fmt.Sprintf("invalid %s header %q: %v", store.WaitForHeader, e.waitFor, err)}
+			e.wait = &wt
+			continue
+		}
+		k := waitKey{ws: e.ws, groupID: gid}
+		waitKeyForEvent[i] = &k
+		if !slices.Contains(waitByGroup[gid], e.ws) {
+			waitByGroup[gid] = append(waitByGroup[gid], e.ws)
+		}
+	}
+
+	groupIDSet := map[string]struct{}{}
+	for gid, d := range counts {
+		if *d != (groupDelta{}) {
+			groupIDSet[gid] = struct{}{}
+		}
+	}
+	for gid := range waitByGroup {
+		groupIDSet[gid] = struct{}{}
+	}
+	groupIDs := sortedKeys(groupIDSet)
+
+	callbacks := false
+	var groupEvents []stepEvent
+	lockedWait := map[waitKey]waitTarget{}
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	for _, gid := range groupIDs {
+		var (
+			updated   store.Group
+			hasUpdate bool
+		)
+		if d := counts[gid]; d != nil && *d != (groupDelta{}) {
+			g, err := scanGroup(s.queryRow(ctx, tx, `UPDATE task_groups SET total = total + ?,
+					succeeded = succeeded + ?, failed = failed + ?, cancelled = cancelled + ?
+				WHERE id = ? AND status IN (?, ?)
+				RETURNING `+groupColumns,
+				d.total, d.succeeded, d.failed, d.cancelled, gid, store.GroupOpen, store.GroupRunning))
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return false, err
+			}
+			if err == nil {
+				cb, ge, err := s.completeGroupRow(ctx, tx, &g, now)
+				if err != nil {
+					return false, err
+				}
+				callbacks = callbacks || cb
+				groupEvents = append(groupEvents, ge...)
+				updated, hasUpdate = g, true
+			}
+		}
+		for _, ws := range waitByGroup[gid] {
+			k := waitKey{ws: ws, groupID: gid}
+			if hasUpdate && updated.WorkspaceID == ws {
+				lockedWait[k] = waitTarget{group: updated}
+				continue
+			}
+			wt, err := s.lockWaitGroup(ctx, tx, ws, gid)
+			if err != nil {
+				return false, err
+			}
+			lockedWait[k] = wt
+		}
+	}
+	for i, k := range waitKeyForEvent {
+		if k != nil {
+			wt := lockedWait[*k]
+			resolved[i].wait = &wt
+		}
+	}
+	allEvents := append(groupEvents, resolved...)
+	en, err := s.advanceSteps(ctx, tx, allEvents)
+	return callbacks || en, err
+}
+
+func (s *Store) resolveStepEvents(ctx context.Context, tx *sql.Tx, events []stepEvent) ([]stepEvent, error) {
+	if len(events) == 0 {
+		return nil, nil
+	}
+	out := make([]stepEvent, 0, len(events))
+	for _, e := range events {
+		if e.runID == "" {
+			err := s.queryRow(ctx, tx, `SELECT run_id, workspace_id FROM workflow_steps WHERE id = ?`, e.stepID).Scan(&e.runID, &e.ws)
+			if errors.Is(err, sql.ErrNoRows) {
+				continue // its run was swept
+			}
+			if err != nil {
+				return nil, err
+			}
+		}
+		out = append(out, e)
+	}
+	return out, nil
+}
+
 // advanceSteps records what the events say about their steps, which the
 // transaction has just finished the tasks (or groups) of, and starts the
-// steps they unblock. It reports whether it enqueued any task.
+// steps they unblock. Events are sorted by (runID, stepID) so concurrent
+// transactions lock runs in the same order. It reports whether it enqueued any
+// task.
 func (s *Store) advanceSteps(ctx context.Context, tx *sql.Tx, events []stepEvent) (bool, error) {
+	if len(events) == 0 {
+		return false, nil
+	}
+	resolved, err := s.resolveStepEvents(ctx, tx, events)
+	if err != nil {
+		return false, err
+	}
+	// Pre-lock any wait target groups not already locked by finishGroupsAndSteps
+	// in sorted groupID order before acquiring any run locks.
+	type waitKey struct {
+		ws      workspace.ID
+		groupID string
+	}
+	waitByGroup := map[string][]workspace.ID{}
+	waitKeyForEvent := make([]*waitKey, len(resolved))
+	for i := range resolved {
+		e := &resolved[i]
+		if e.wait != nil || e.group || e.state != store.TaskSucceeded || e.waitFor == "" {
+			continue
+		}
+		_, gid, err := parseWaitFor(e.waitFor)
+		if err != nil {
+			wt := waitTarget{invalid: fmt.Sprintf("invalid %s header %q: %v", store.WaitForHeader, e.waitFor, err)}
+			e.wait = &wt
+			continue
+		}
+		k := waitKey{ws: e.ws, groupID: gid}
+		waitKeyForEvent[i] = &k
+		if !slices.Contains(waitByGroup[gid], e.ws) {
+			waitByGroup[gid] = append(waitByGroup[gid], e.ws)
+		}
+	}
+	if len(waitByGroup) > 0 {
+		lockedWait := map[waitKey]waitTarget{}
+		for _, gid := range sortedKeys(waitByGroup) {
+			for _, ws := range waitByGroup[gid] {
+				wt, err := s.lockWaitGroup(ctx, tx, ws, gid)
+				if err != nil {
+					return false, err
+				}
+				lockedWait[waitKey{ws: ws, groupID: gid}] = wt
+			}
+		}
+		for i, k := range waitKeyForEvent {
+			if k != nil {
+				wt := lockedWait[*k]
+				resolved[i].wait = &wt
+			}
+		}
+	}
+
+	slices.SortFunc(resolved, func(a, b stepEvent) int {
+		if c := strings.Compare(a.runID, b.runID); c != 0 {
+			return c
+		}
+		return strings.Compare(a.stepID, b.stepID)
+	})
 	enqueued := false
-	for _, e := range events {
+	for _, e := range resolved {
 		en, err := s.advanceStep(ctx, tx, e)
 		if err != nil {
 			return false, err
@@ -879,24 +1118,28 @@ func (s *Store) advanceSteps(ctx context.Context, tx *sql.Tx, events []stepEvent
 }
 
 func (s *Store) advanceStep(ctx context.Context, tx *sql.Tx, e stepEvent) (bool, error) {
-	var (
-		runID string
-		ws    workspace.ID
-	)
-	err := s.queryRow(ctx, tx, `SELECT run_id, workspace_id FROM workflow_steps WHERE id = ?`, e.stepID).Scan(&runID, &ws)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil // its run was swept
+	runID, ws := e.runID, e.ws
+	if runID == "" {
+		err := s.queryRow(ctx, tx, `SELECT run_id, workspace_id FROM workflow_steps WHERE id = ?`, e.stepID).Scan(&runID, &ws)
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil // its run was swept
+		}
+		if err != nil {
+			return false, err
+		}
 	}
-	if err != nil {
-		return false, err
-	}
-	// A group the step hands its completion to is locked first, as
-	// completeGroup holds it when it reaches the run, so the two always
-	// lock in the same order.
+	// A group the step hands its completion to is locked first (normally
+	// pre-locked in sorted groupID order by finishGroupsAndSteps/advanceSteps),
+	// as completeGroup holds it when it reaches the run.
 	var wait waitTarget
 	if !e.group && e.state == store.TaskSucceeded && e.waitFor != "" {
-		if wait, err = s.lockWaitTarget(ctx, tx, ws, e.waitFor); err != nil {
-			return false, err
+		if e.wait != nil {
+			wait = *e.wait
+		} else {
+			var err error
+			if wait, err = s.lockWaitTarget(ctx, tx, ws, e.waitFor); err != nil {
+				return false, err
+			}
 		}
 	}
 	// Then the run, then the step: every transaction that changes a run's
@@ -1032,14 +1275,18 @@ type waitTarget struct {
 // completing commits second sees the other. Another workspace's group is
 // not found.
 func (s *Store) lockWaitTarget(ctx context.Context, tx *sql.Tx, ws workspace.ID, header string) (waitTarget, error) {
-	typ, groupID, err := parseWaitFor(header)
+	_, groupID, err := parseWaitFor(header)
 	if err != nil {
 		return waitTarget{invalid: fmt.Sprintf("invalid %s header %q: %v", store.WaitForHeader, header, err)}, nil
 	}
+	return s.lockWaitGroup(ctx, tx, ws, groupID)
+}
+
+func (s *Store) lockWaitGroup(ctx context.Context, tx *sql.Tx, ws workspace.ID, groupID string) (waitTarget, error) {
 	g, err := scanGroup(s.queryRow(ctx, tx, `UPDATE task_groups SET status = status
 		WHERE workspace_id = ? AND id = ? RETURNING `+groupColumns, ws, groupID))
 	if errors.Is(err, sql.ErrNoRows) {
-		return waitTarget{invalid: fmt.Sprintf("invalid %s header: %s %q does not exist", store.WaitForHeader, typ, groupID)}, nil
+		return waitTarget{invalid: fmt.Sprintf("invalid %s header: group %q does not exist", store.WaitForHeader, groupID)}, nil
 	}
 	return waitTarget{group: g}, err
 }
@@ -1070,14 +1317,15 @@ func groupOutcome(g store.Group) (ok bool, reason string) {
 		g.ID, g.Succeeded, g.Total, g.Failed, g.Cancelled)
 }
 
-// groupSteps finishes the steps waiting for g, which the transaction has
-// just completed, and reports whether that enqueued any task.
-func (s *Store) groupSteps(ctx context.Context, tx *sql.Tx, g store.Group) (bool, error) {
-	rows, err := s.query(ctx, tx, `SELECT id FROM workflow_steps
-		WHERE workspace_id = ? AND wait_type = 'group' AND wait_id = ? AND status = ?`,
+// groupStepEvents collects the steps waiting for g, which the transaction has
+// just completed, without locking any workflow runs yet.
+func (s *Store) groupStepEvents(ctx context.Context, tx *sql.Tx, g store.Group) ([]stepEvent, error) {
+	rows, err := s.query(ctx, tx, `SELECT id, run_id, workspace_id FROM workflow_steps
+		WHERE workspace_id = ? AND wait_type = 'group' AND wait_id = ? AND status = ?
+		ORDER BY run_id, id`,
 		g.WorkspaceID, g.ID, store.StepWaiting)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	var events []stepEvent
 	ok, reason := groupOutcome(g)
@@ -1086,17 +1334,18 @@ func (s *Store) groupSteps(ctx context.Context, tx *sql.Tx, g store.Group) (bool
 		state = store.TaskSucceeded
 	}
 	for rows.Next() {
-		var stepID string
-		if err := rows.Scan(&stepID); err != nil {
+		var stepID, runID string
+		var ws workspace.ID
+		if err := rows.Scan(&stepID, &runID, &ws); err != nil {
 			rows.Close()
-			return false, err
+			return nil, err
 		}
-		events = append(events, stepEvent{stepID: stepID, state: state, reason: reason, group: true})
+		events = append(events, stepEvent{stepID: stepID, runID: runID, ws: ws, state: state, reason: reason, group: true})
 	}
 	if err := rows.Close(); err != nil {
-		return false, err
+		return nil, err
 	}
-	return s.advanceSteps(ctx, tx, events)
+	return events, rows.Err()
 }
 
 // taskEvents are the events for step tasks that a transaction finished

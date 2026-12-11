@@ -708,3 +708,161 @@ func testRetryWorkflowRunWaitFor(t *testing.T, open func() store.Store) {
 	}
 	wantSteps(t, retryRun(t, s, ws, r.ID), store.WorkflowRunning, "prices=waiting", "fx=pending", "analytics=blocked")
 }
+
+// testWorkflowConcurrency covers workflow races and lock-ordering edge cases
+// across SQLite and Postgres: retrying a run while a cancelled step still has
+// an in-flight lease, concurrent PutWorkflow creates, concurrent FinishAttempts
+// mixing group completions and Workly-Wait-For across runs, and cancelling a
+// run concurrently with CancelTask / CancelPendingTasks.
+func testWorkflowConcurrency(t *testing.T, open func() store.Store) {
+	s := seeded(t, open)
+	ctx, ws := t.Context(), workspace.Default
+
+	// 1. Retrying a workflow run while a cancelled step's task still holds an
+	// active lease must fail with ErrInvalidState instead of resetting the
+	// task to pending with a live lease.
+	putWorkflow(t, s, ws, "inflight-cancel", step("a"), step("b", "a"))
+	r := startRun(t, s, ws, "inflight-cancel")
+	claimed := claimSteps(t, s, ws, store.WorkflowQueue)["a"]
+	if _, err := s.CancelTask(ctx, ws, claimed.ID); err != nil {
+		t.Fatalf("CancelTask: %v", err)
+	}
+	wantSteps(t, getWfRun(t, s, ws, r.ID), store.WorkflowFailed, "a=failed", "b=skipped")
+	if _, err := s.RetryWorkflowRun(ctx, ws, r.ID, now()); !errors.Is(err, store.ErrInvalidState) {
+		t.Fatalf("RetryWorkflowRun while cancelled step still leased = %v, want ErrInvalidState", err)
+	}
+	// Once the in-flight attempt finishes and clears its lease, retry succeeds.
+	deliver(t, s, claimed, store.TaskSucceeded, nil)
+	retried := retryRun(t, s, ws, r.ID)
+	wantSteps(t, retried, store.WorkflowRunning, "a=pending", "b=blocked")
+	if retried.Attempt != 2 {
+		t.Fatalf("retried attempt = %d, want 2", retried.Attempt)
+	}
+
+	// 2. Concurrent PutWorkflow for the same new name must not fail with a
+	// duplicate key error, and exactly one caller gets created=true.
+	var (
+		wg      sync.WaitGroup
+		created int
+		mu      sync.Mutex
+	)
+	for range 6 {
+		wg.Go(func() {
+			_, c, err := s.PutWorkflow(ctx, ws, "concurrent-put", store.WorkflowConfig{Steps: []store.WorkflowStepConfig{step("only")}})
+			if err != nil {
+				t.Errorf("PutWorkflow: %v", err)
+				return
+			}
+			if c {
+				mu.Lock()
+				created++
+				mu.Unlock()
+			}
+		})
+	}
+	wg.Wait()
+	if created != 1 {
+		t.Fatalf("concurrent PutWorkflow created count = %d, want 1", created)
+	}
+
+	// 3. Batched FinishAttempts completing group G1 (which unblocks run R1)
+	// while a step of R2 attaches Workly-Wait-For: group/G2, racing with
+	// CloseGroup(G2) (which unblocks R1). Must not deadlock.
+	if _, _, err := s.PutQueue(ctx, ws, "members", store.DefaultQueueConfig()); err != nil {
+		t.Fatalf("PutQueue: %v", err)
+	}
+	putWorkflow(t, s, ws, "cross-lock", step("s1"), step("s2"))
+	for range 5 {
+		g1 := mustCreateGroup(t, s, ws, store.NewGroup{})
+		m1 := mustCreate(t, s, ws, store.NewTask{Queue: "members", GroupID: g1.ID})
+		closeGroup(t, s, g1)
+
+		g2 := mustCreateGroup(t, s, ws, store.NewGroup{})
+		r1 := startRun(t, s, ws, "cross-lock")
+		r2 := startRun(t, s, ws, "cross-lock")
+		all := claimAll(t, s, ws, store.WorkflowQueue)
+		byRunStep := map[string]store.Task{}
+		for _, task := range all {
+			byRunStep[task.Headers["Workly-Workflow-Run-Id"]+":"+task.Headers["Workly-Workflow-Step"]] = task
+		}
+		// R1.s1 waits on G1, R1.s2 waits on G2.
+		deliver(t, s, byRunStep[r1.ID+":s1"], store.TaskSucceeded, map[string]string{store.WaitForHeader: "group/" + g1.ID})
+		deliver(t, s, byRunStep[r1.ID+":s2"], store.TaskSucceeded, map[string]string{store.WaitForHeader: "group/" + g2.ID})
+		deliver(t, s, byRunStep[r2.ID+":s2"], store.TaskSucceeded, nil)
+
+		// Claim m1 (member of G1) and finish m1 + R2.s1 (waiting on G2) in one
+		// FinishAttempts batch concurrently with CloseGroup(G2).
+		qMembers, _ := s.GetQueue(ctx, ws, "members")
+		claimedMembers, err := s.ClaimTasks(ctx, qMembers, 1, now(), time.Minute)
+		if err != nil || len(claimedMembers) != 1 || claimedMembers[0].ID != m1.ID {
+			t.Fatalf("ClaimTasks members = %v, %v", claimedMembers, err)
+		}
+		r2s1 := byRunStep[r2.ID+":s1"]
+		var race sync.WaitGroup
+		race.Go(func() {
+			t0 := now()
+			out, err := s.FinishAttempts(ctx, []store.FinishedAttempt{
+				{
+					Workspace: ws,
+					AttemptResult: store.AttemptResult{
+						NextState: store.TaskSucceeded,
+						Attempt:   store.Attempt{TaskID: m1.ID, Number: claimedMembers[0].AttemptCount, StartedAt: t0, FinishedAt: t0, Outcome: store.OutcomeSuccess},
+					},
+				},
+				{
+					Workspace: ws,
+					AttemptResult: store.AttemptResult{
+						NextState: store.TaskSucceeded,
+						Attempt: store.Attempt{
+							TaskID: r2s1.ID, Number: r2s1.AttemptCount, StartedAt: t0, FinishedAt: t0, Outcome: store.OutcomeSuccess,
+							ResponseHeaders: map[string]string{store.WaitForHeader: "group/" + g2.ID},
+						},
+					},
+				},
+			})
+			if err != nil {
+				t.Errorf("FinishAttempts: %v", err)
+				return
+			}
+			for _, o := range out {
+				if o.Err != nil {
+					t.Errorf("FinishAttempts outcome err: %v", o.Err)
+				}
+			}
+		})
+		race.Go(func() {
+			if _, err := s.CloseGroup(ctx, ws, g2.ID); err != nil {
+				t.Errorf("CloseGroup: %v", err)
+			}
+		})
+		race.Wait()
+		wantSteps(t, getWfRun(t, s, ws, r1.ID), store.WorkflowSucceeded, "s1=succeeded", "s2=succeeded")
+		wantSteps(t, getWfRun(t, s, ws, r2.ID), store.WorkflowSucceeded, "s1=succeeded", "s2=succeeded")
+	}
+
+	// 4. CancelTask / CancelPendingTasks racing with CancelWorkflowRun must
+	// not deadlock.
+	putWorkflow(t, s, ws, "cancel-race", step("a"), step("b"), step("c"))
+	for range 5 {
+		run := getWfRun(t, s, ws, startRun(t, s, ws, "cancel-race").ID)
+		var race sync.WaitGroup
+		race.Go(func() {
+			_, err := s.CancelWorkflowRun(ctx, ws, run.ID)
+			if err != nil && !errors.Is(err, store.ErrInvalidState) {
+				t.Errorf("CancelWorkflowRun: %v", err)
+			}
+		})
+		race.Go(func() {
+			_, err := s.CancelTask(ctx, ws, run.Steps[0].TaskID)
+			if err != nil && !errors.Is(err, store.ErrInvalidState) {
+				t.Errorf("CancelTask: %v", err)
+			}
+		})
+		race.Go(func() {
+			if _, err := s.CancelPendingTasks(ctx, ws, store.WorkflowQueue); err != nil {
+				t.Errorf("CancelPendingTasks: %v", err)
+			}
+		})
+		race.Wait()
+	}
+}

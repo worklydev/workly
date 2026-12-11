@@ -81,11 +81,18 @@ func (w *resultWriter) write(batch []resultReq) {
 		rs[i] = req.result
 	}
 	out, err := w.store.FinishAttempts(ctx, rs)
-	if err != nil && len(batch) > 1 {
+	if err != nil && ctx.Err() == nil && len(batch) > 1 {
 		// Write one at a time, so a result the database rejects doesn't
-		// take the rest of the batch with it.
+		// take the rest of the batch with it. Give the fallback loop its own
+		// bounded budget rather than inheriting a nearly-expired batch deadline.
+		fbCtx, fbCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer fbCancel()
 		for _, req := range batch {
-			state, err := w.store.FinishAttempt(ctx, req.result.Workspace, req.result.AttemptResult)
+			if fbCtx.Err() != nil {
+				req.reply <- store.FinishOutcome{Err: fbCtx.Err()}
+				continue
+			}
+			state, err := w.store.FinishAttempt(fbCtx, req.result.Workspace, req.result.AttemptResult)
 			req.reply <- store.FinishOutcome{State: state, Err: err}
 		}
 		return

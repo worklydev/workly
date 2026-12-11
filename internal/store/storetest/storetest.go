@@ -89,6 +89,7 @@ func Run(t *testing.T, factory Factory) {
 		{"WorkflowQueues", testWorkflowQueues},
 		{"WorkflowWaitFor", testWorkflowWaitFor},
 		{"WorkflowWaitRace", testWorkflowWaitRace},
+		{"WorkflowConcurrency", testWorkflowConcurrency},
 		{"WorkflowSnapshot", testWorkflowSnapshot},
 		{"ScheduledWorkflowOverlap", testScheduledWorkflowOverlap},
 		{"ExpireWorkflowRuns", testExpireWorkflowRuns},

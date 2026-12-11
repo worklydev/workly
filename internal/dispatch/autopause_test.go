@@ -2,7 +2,9 @@ package dispatch
 
 import (
 	"context"
+	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -175,4 +177,257 @@ func waitForQueue(t *testing.T, s store.Store, name string, ok func(store.Queue)
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+}
+
+type hookAutoPauseStore struct {
+	store.Store
+	onAutoPause func()
+}
+
+func (h *hookAutoPauseStore) AutoPauseQueue(ctx context.Context, ws workspace.ID, name, errMsg string, now, nextProbe time.Time) (bool, error) {
+	if h.onAutoPause != nil {
+		h.onAutoPause()
+	}
+	return h.Store.AutoPauseQueue(ctx, ws, name, errMsg, now, nextProbe)
+}
+
+// TestAutoPauseConcurrentPauseAndSuccess verifies that a delivery succeeding
+// while a failing delivery is about to write AutoPauseQueue cannot leave the
+// queue stuck auto-paused.
+func TestAutoPauseConcurrentPauseAndSuccess(t *testing.T) {
+	forEachStore(t, func(t *testing.T, open func() store.Store) {
+		s := setup(t, open)
+		putQueue(t, s, "q", func(c *store.QueueConfig) {
+			c.AutoPauseAfter = 2
+			c.MaxConcurrency = 3
+		})
+		q, err := s.GetQueue(t.Context(), workspace.Default, "q")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Force the interleaving: T2 hits threshold and enters AutoPauseQueue
+		// right as T3 succeeds; regardless of which wins autoPauseMu, the
+		// queue must end up unpaused.
+		enteredPause := make(chan struct{}, 1)
+		releasePause := make(chan struct{})
+		hs := &hookAutoPauseStore{
+			Store: s,
+			onAutoPause: func() {
+				select {
+				case enteredPause <- struct{}{}:
+				default:
+				}
+				<-releasePause
+			},
+		}
+		d := New(Options{
+			Store:           hs,
+			Logger:          slog.New(slog.DiscardHandler),
+			SigningSecret:   secret,
+			FirstProbeDelay: time.Hour,
+			MaxProbeDelay:   time.Hour,
+		})
+		claimed := time.Now().Add(-time.Second)
+
+		// Failure 1
+		d.autoPause(t.Context(), q, claimed, result{outcome: store.OutcomeHTTPError, status: 503, err: "HTTP 503"}, false)
+
+		// Failure 2 triggers pause; concurrent success runs while pause is in flight.
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			d.autoPause(t.Context(), q, claimed, result{outcome: store.OutcomeHTTPError, status: 503, err: "HTTP 503"}, false)
+		})
+		select {
+		case <-enteredPause:
+		case <-time.After(5 * time.Second):
+			t.Fatal("AutoPauseQueue was not called")
+		}
+		wg.Go(func() {
+			d.autoPause(t.Context(), q, claimed, result{outcome: store.OutcomeSuccess, status: 200}, false)
+		})
+		// Give T3 time to execute its d.mu critical section and wait on autoPauseMu.
+		time.Sleep(50 * time.Millisecond)
+		close(releasePause)
+		wg.Wait()
+
+		got, err := s.GetQueue(t.Context(), workspace.Default, "q")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.AutoPaused != nil {
+			t.Fatalf("queue left auto-paused after concurrent success: %+v", got.AutoPaused)
+		}
+	})
+}
+
+// TestAutoPauseInterruptedProbeDoesNotBackoff verifies that a probe cut off by
+// dispatcher shutdown (OutcomeLost) does not call ProbeFailed or double backoff.
+func TestAutoPauseInterruptedProbeDoesNotBackoff(t *testing.T) {
+	forEachStore(t, func(t *testing.T, open func() store.Store) {
+		s := setup(t, open)
+		putQueue(t, s, "q", func(c *store.QueueConfig) {
+			c.AutoPauseAfter = 1
+		})
+		now := time.Now().UTC().Truncate(time.Millisecond)
+		if ok, err := s.AutoPauseQueue(t.Context(), workspace.Default, "q", "HTTP 503", now, now.Add(time.Minute)); err != nil || !ok {
+			t.Fatalf("AutoPauseQueue = %v, %v", ok, err)
+		}
+		q, err := s.GetQueue(t.Context(), workspace.Default, "q")
+		if err != nil {
+			t.Fatal(err)
+		}
+		d := New(Options{Store: s, Logger: slog.New(slog.DiscardHandler), SigningSecret: secret})
+		d.autoPause(t.Context(), q, now, result{outcome: store.OutcomeLost, err: "delivery interrupted by dispatcher shutdown"}, true)
+
+		got, err := s.GetQueue(t.Context(), workspace.Default, "q")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.AutoPaused == nil || got.AutoPaused.Probes != 0 || got.AutoPaused.Error != "HTTP 503" {
+			t.Fatalf("after interrupted probe, AutoPaused = %+v, want Probes=0 Error=HTTP 503", got.AutoPaused)
+		}
+	})
+}
+
+// TestReleasedDoesNotClobberRateBucket verifies that finishing a task claimed
+// under an old queue rate limit does not reset the bucket after a rate increase.
+func TestReleasedDoesNotClobberRateBucket(t *testing.T) {
+	d := New(Options{Logger: slog.New(slog.DiscardHandler), SigningSecret: secret})
+	now := time.Now()
+	oldQ := store.Queue{WorkspaceID: workspace.Default, Name: "q", QueueConfig: store.QueueConfig{RatePerSecond: 10}}
+	newQ := store.Queue{WorkspaceID: workspace.Default, Name: "q", QueueConfig: store.QueueConfig{RatePerSecond: 1000}}
+
+	d.reserve(oldQ, 1, now)
+	// Rate is raised to 1000/s and bucket refills to burst=100.
+	d.mu.Lock()
+	st := d.queueState(newQ)
+	st.bucket.refill(now.Add(time.Second))
+	d.mu.Unlock()
+
+	// Completing the task claimed under oldQ must not reset rate=10 / burst=1.
+	d.released(oldQ)
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if st.bucket.rate != 1000 || st.bucket.burst != 100 || st.bucket.tokens < 99 {
+		t.Fatalf("bucket after released(oldQ) = rate:%v burst:%v tokens:%v", st.bucket.rate, st.bucket.burst, st.bucket.tokens)
+	}
+}
+
+type fakeLeader struct {
+	wake chan struct{}
+	lost chan struct{}
+	once sync.Once
+}
+
+func (l *fakeLeader) Wake() <-chan struct{} { return l.wake }
+func (l *fakeLeader) Lost() <-chan struct{} { return l.lost }
+func (l *fakeLeader) Release()              { l.lose() }
+func (l *fakeLeader) lose()                 { l.once.Do(func() { close(l.lost) }) }
+
+type fakeLeaderStore struct {
+	store.Store
+	leader *fakeLeader
+}
+
+func (f *fakeLeaderStore) TryLead(context.Context) (store.Leader, error) { return f.leader, nil }
+
+type probeAlerts struct {
+	started   chan struct{}
+	cancelled chan struct{}
+}
+
+func (p *probeAlerts) Run(ctx context.Context) {
+	select {
+	case p.started <- struct{}{}:
+	default:
+	}
+	<-ctx.Done()
+	select {
+	case p.cancelled <- struct{}{}:
+	default:
+	}
+}
+
+// TestLeaderLostStopsBackgroundBeforeDrain verifies that losing leadership
+// clears IsLeader and cancels Alerts.Run immediately, before drain() finishes
+// waiting for in-flight deliveries.
+func TestLeaderLostStopsBackgroundBeforeDrain(t *testing.T) {
+	forEachStore(t, func(t *testing.T, open func() store.Store) {
+		s := setup(t, open)
+		putQueue(t, s, "q", nil)
+
+		deliveryStarted := make(chan struct{}, 1)
+		releaseDelivery := make(chan struct{})
+		ep := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case deliveryStarted <- struct{}{}:
+			default:
+			}
+			<-releaseDelivery
+		}))
+		defer ep.Close()
+		var releaseOnce sync.Once
+		release := func() { releaseOnce.Do(func() { close(releaseDelivery) }) }
+		defer release()
+
+		enqueue(t, s, store.NewTask{URL: ep.URL})
+
+		fl := &fakeLeader{wake: make(chan struct{}, 1), lost: make(chan struct{})}
+		pa := &probeAlerts{started: make(chan struct{}, 1), cancelled: make(chan struct{}, 1)}
+		d := New(Options{
+			Store:               &fakeLeaderStore{Store: s, leader: fl},
+			Logger:              slog.New(slog.DiscardHandler),
+			SigningSecret:       secret,
+			PollInterval:        20 * time.Millisecond,
+			ReapInterval:        time.Hour,
+			LeaderRetryInterval: time.Hour,
+			ShutdownTimeout:     5 * time.Second,
+			Alerts:              pa,
+		})
+
+		runCtx, stopRun := context.WithCancel(t.Context())
+		defer stopRun()
+		leadDone := make(chan struct{})
+		go func() {
+			defer close(leadDone)
+			d.lead(runCtx, fl)
+		}()
+
+		select {
+		case <-deliveryStarted:
+		case <-time.After(5 * time.Second):
+			t.Fatal("delivery did not start")
+		}
+		select {
+		case <-pa.started:
+		case <-time.After(5 * time.Second):
+			t.Fatal("alerts did not start")
+		}
+
+		// Trigger leadership loss while the delivery is still blocked in drain().
+		fl.lose()
+
+		select {
+		case <-pa.cancelled:
+		case <-time.After(2 * time.Second):
+			t.Fatal("Alerts.Run was not cancelled before drain() finished")
+		}
+		if d.leading.Load() {
+			t.Fatal("d.leading still true during drain() after leader.Lost()")
+		}
+		// Delivery is still draining, so lead() must still be running.
+		select {
+		case <-leadDone:
+			t.Fatal("lead() returned before in-flight delivery finished")
+		default:
+		}
+		release()
+		select {
+		case <-leadDone:
+		case <-time.After(5 * time.Second):
+			t.Fatal("lead() did not exit after delivery finished")
+		}
+	})
 }

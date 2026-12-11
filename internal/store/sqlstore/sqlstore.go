@@ -457,12 +457,10 @@ func (s *Store) DeleteQueue(ctx context.Context, ws workspace.ID, name string) e
 		if _, err := s.exec(ctx, tx, `DELETE FROM queues WHERE workspace_id = ? AND name = ?`, ws, name); err != nil {
 			return err
 		}
-		if callbacks, err = s.applyGroupCounts(ctx, tx, counts); err != nil {
+		if callbacks, err = s.finishGroupsAndSteps(ctx, tx, counts, taskEvents(steps, fmt.Sprintf("its queue %q was deleted", name))); err != nil {
 			return err
 		}
-		en, err := s.advanceSteps(ctx, tx, taskEvents(steps, fmt.Sprintf("its queue %q was deleted", name)))
-		callbacks = callbacks || en
-		return err
+		return nil
 	})
 	if callbacks {
 		s.wake()
@@ -713,19 +711,25 @@ func (s *Store) QueueFailures(ctx context.Context, ws workspace.ID, queue string
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	for i, g := range groups {
+	out := groups[:0]
+	for _, g := range groups {
 		var body sql.NullString
 		err := s.queryRow(ctx, s.db, `SELECT t.id, a.response_body FROM tasks t
 				LEFT JOIN attempts a ON a.task_id = t.id AND a.number = t.attempt_count
 			WHERE t.workspace_id = ? AND t.queue = ? AND t.state = 'failed' AND t.finished_at IS NOT NULL
 				AND COALESCE(t.last_error, '') = ?
-			ORDER BY t.finished_at DESC LIMIT 1`, ws, queue, g.Error).Scan(&groups[i].LatestTaskID, &body)
+			ORDER BY t.finished_at DESC LIMIT 1`, ws, queue, g.Error).Scan(&g.LatestTaskID, &body)
+		if errors.Is(err, sql.ErrNoRows) {
+			// Retried or swept between the summary query and this lookup.
+			continue
+		}
 		if err != nil {
 			return nil, err
 		}
-		groups[i].ResponseBody = truncateUTF8(body.String, maxGroupedBody)
+		g.ResponseBody = truncateUTF8(body.String, maxGroupedBody)
+		out = append(out, g)
 	}
-	return groups, nil
+	return out, nil
 }
 
 // truncateUTF8 cuts s to at most n bytes without splitting a character.
@@ -749,8 +753,10 @@ func (s *Store) CancelPendingTasks(ctx context.Context, ws workspace.ID, queue s
 			return err
 		}
 		now := s.ts(time.Now())
+		// Cancel non-step tasks first and apply their group counts before
+		// locking any workflow runs, preserving group -> run -> step task order.
 		u, err := s.updateTasks(ctx, tx, `UPDATE tasks SET state = 'cancelled', finished_at = ?, updated_at = ?
-			WHERE workspace_id = ? AND queue = ? AND state = 'pending'`, now, now, ws, queue)
+			WHERE workspace_id = ? AND queue = ? AND state = 'pending' AND workflow_step_id IS NULL`, now, now, ws, queue)
 		if err != nil {
 			return err
 		}
@@ -759,15 +765,73 @@ func (s *Store) CancelPendingTasks(ctx context.Context, ws workspace.ID, queue s
 		for groupID, k := range u.groups {
 			counts.move(groupID, store.TaskPending, store.TaskCancelled, k)
 		}
-		if callbacks, err = s.applyGroupCounts(ctx, tx, counts); err != nil {
-			return err
-		}
-		cb, err := s.taskCallbacks(ctx, tx, u.callbacks)
+		cbGroups, groupEvents, err := s.applyGroupCountsOnly(ctx, tx, counts)
 		if err != nil {
 			return err
 		}
-		en, err := s.advanceSteps(ctx, tx, taskEvents(u.steps, "its task was cancelled"))
-		callbacks = callbacks || cb || en
+		cbTasks, err := s.taskCallbacks(ctx, tx, u.callbacks)
+		if err != nil {
+			return err
+		}
+
+		// Lock the workflow runs of any pending step tasks in sorted run_id
+		// order before cancelling those step tasks, matching stopRun's order.
+		rows, err := s.query(ctx, tx, `SELECT t.id, s.run_id FROM tasks t
+			JOIN workflow_steps s ON s.id = t.workflow_step_id
+			WHERE t.workspace_id = ? AND t.queue = ? AND t.state = 'pending'`, ws, queue)
+		if err != nil {
+			return err
+		}
+		var (
+			stepTaskIDs []string
+			runIDSet    = map[string]struct{}{}
+		)
+		for rows.Next() {
+			var taskID, runID string
+			if err := rows.Scan(&taskID, &runID); err != nil {
+				rows.Close()
+				return err
+			}
+			stepTaskIDs = append(stepTaskIDs, taskID)
+			runIDSet[runID] = struct{}{}
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		for _, e := range groupEvents {
+			if e.runID != "" {
+				runIDSet[e.runID] = struct{}{}
+			}
+		}
+		for _, runID := range sortedKeys(runIDSet) {
+			if _, err := s.lockRun(ctx, tx, ws, runID); err != nil && !errors.Is(err, store.ErrNotFound) {
+				return err
+			}
+		}
+
+		var stepIDs []string
+		for lo := 0; lo < len(stepTaskIDs); lo += 500 {
+			chunk := stepTaskIDs[lo:min(lo+500, len(stepTaskIDs))]
+			args := make([]any, 0, 3+len(chunk))
+			args = append(args, now, now, ws)
+			for _, id := range chunk {
+				args = append(args, id)
+			}
+			su, err := s.updateTasks(ctx, tx, `UPDATE tasks SET state = 'cancelled', finished_at = ?, updated_at = ?
+				WHERE workspace_id = ? AND state = 'pending' AND id IN (`+placeholders(len(chunk))+`)`, args...)
+			if err != nil {
+				return err
+			}
+			n += su.n
+			stepIDs = append(stepIDs, su.steps...)
+		}
+
+		allEvents := append(groupEvents, taskEvents(stepIDs, "its task was cancelled")...)
+		en, err := s.advanceSteps(ctx, tx, allEvents)
+		callbacks = cbGroups || cbTasks || en
 		return err
 	})
 	if callbacks {
@@ -1226,6 +1290,19 @@ func (s *Store) CancelTask(ctx context.Context, ws workspace.ID, id string) (sto
 		callbacks bool
 	)
 	err := s.inTx(ctx, func(tx *sql.Tx) error {
+		// Step tasks belong to a workflow run (and never a group): lock the
+		// run before updating the task so this matches stopRun's lock order.
+		var runID string
+		if err := s.queryRow(ctx, tx, `SELECT s.run_id FROM tasks t
+			JOIN workflow_steps s ON s.id = t.workflow_step_id
+			WHERE t.workspace_id = ? AND t.id = ?`, ws, id).Scan(&runID); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if runID != "" {
+			if _, err := s.lockRun(ctx, tx, ws, runID); err != nil && !errors.Is(err, store.ErrNotFound) {
+				return err
+			}
+		}
 		now := s.ts(time.Now())
 		// A running task keeps its lease, so its in-flight attempt can still
 		// be recorded (see FinishAttempt).
@@ -1239,18 +1316,15 @@ func (s *Store) CancelTask(ctx context.Context, ws workspace.ID, id string) (sto
 			// Pending and running count alike.
 			counts.move(groupID, store.TaskPending, store.TaskCancelled, 1)
 		}
-		if callbacks, err = s.applyGroupCounts(ctx, tx, counts); err != nil {
-			return err
-		}
 		cb, err := s.taskCallbacks(ctx, tx, u.callbacks)
 		if err != nil {
 			return err
 		}
-		en, err := s.advanceSteps(ctx, tx, taskEvents(u.steps, "its task was cancelled"))
+		en, err := s.finishGroupsAndSteps(ctx, tx, counts, taskEvents(u.steps, "its task was cancelled"))
 		if err != nil {
 			return err
 		}
-		callbacks = callbacks || cb || en
+		callbacks = cb || en
 		if t, err = s.getTask(ctx, tx, ws, id); err != nil {
 			return err
 		}
@@ -1424,7 +1498,7 @@ func (s *Store) AutoPauseQueue(ctx context.Context, ws workspace.ID, name, errMs
 	res, err := s.exec(ctx, s.db, `UPDATE queues
 		SET auto_paused_at = ?, auto_pause_error = ?, auto_pause_probes = 0, next_probe_at = ?, updated_at = ?
 		WHERE workspace_id = ? AND name = ? AND auto_pause_after IS NOT NULL AND auto_paused_at IS NULL`,
-		s.ts(now), errMsg, s.ts(nextProbe), s.ts(now), ws, name)
+		s.ts(now), cleanText(errMsg), s.ts(nextProbe), s.ts(now), ws, name)
 	if err != nil {
 		return false, err
 	}
@@ -1436,7 +1510,7 @@ func (s *Store) ProbeFailed(ctx context.Context, ws workspace.ID, name, errMsg s
 	_, err := s.exec(ctx, s.db, `UPDATE queues
 		SET auto_pause_error = ?, auto_pause_probes = auto_pause_probes + 1, next_probe_at = ?
 		WHERE workspace_id = ? AND name = ? AND auto_paused_at IS NOT NULL`,
-		errMsg, s.ts(nextProbe), ws, name)
+		cleanText(errMsg), s.ts(nextProbe), ws, name)
 	return err
 }
 
@@ -1628,10 +1702,6 @@ func (s *Store) FinishAttempts(ctx context.Context, rs []store.FinishedAttempt) 
 				return err
 			}
 		}
-		var err error
-		if callbacks, err = s.applyGroupCounts(ctx, tx, counts); err != nil {
-			return err
-		}
 		cb, err := s.taskCallbacks(ctx, tx, withCallback)
 		if err != nil {
 			return err
@@ -1650,8 +1720,8 @@ func (s *Store) FinishAttempts(ctx context.Context, rs []store.FinishedAttempt) 
 			}
 			events = append(events, e)
 		}
-		en, err := s.advanceSteps(ctx, tx, events)
-		callbacks = callbacks || cb || en
+		en, err := s.finishGroupsAndSteps(ctx, tx, counts, events)
+		callbacks = cb || en
 		return err
 	})
 	if err != nil {
@@ -1717,13 +1787,15 @@ func (s *Store) ExpiredLeases(ctx context.Context, now time.Time, limit int) ([]
 
 func (s *Store) DeleteFinishedTasks(ctx context.Context, sw store.Sweep, limit int) (int, error) {
 	// Attempts are deleted by cascade. A task cancelled mid-attempt is kept
-	// until its attempt is recorded.
+	// until its attempt is recorded. The outer finished_at and lease guards
+	// prevent Postgres READ COMMITTED from deleting a task retried after the
+	// subquery ran.
 	where, args := s.sweepWhere("", sw)
-	res, err := s.exec(ctx, s.db, `DELETE FROM tasks WHERE id IN (
+	res, err := s.exec(ctx, s.db, `DELETE FROM tasks WHERE finished_at < ? AND lease_expires_at IS NULL AND id IN (
 			SELECT id FROM tasks
 			WHERE `+where+` AND lease_expires_at IS NULL
 			ORDER BY finished_at LIMIT ?
-		)`, append(args, limit)...)
+		)`, append(append([]any{s.ts(sw.Before)}, args...), limit)...)
 	if err != nil {
 		return 0, err
 	}

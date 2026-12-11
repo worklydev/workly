@@ -8,6 +8,7 @@ package metrics
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"fmt"
 	"math"
@@ -16,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 // Registry holds metric families and writes them in registration order.
@@ -47,13 +49,23 @@ func (r *Registry) OnCollect(fn func(ctx context.Context)) {
 	r.collect = append(r.collect, fn)
 }
 
+// scrapeWriteTimeout bounds writing a rendered metrics payload to a client.
+const scrapeWriteTimeout = 15 * time.Second
+
 // Handler serves the metrics.
 func (r *Registry) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-		bw := bufio.NewWriter(w)
+		// Render into memory before writing to the socket so a slow scraper
+		// never holds scrapeMu or metric mutexes across network I/O.
+		var buf bytes.Buffer
+		bw := bufio.NewWriter(&buf)
 		r.Write(req.Context(), bw)
 		_ = bw.Flush()
+
+		rc := http.NewResponseController(w)
+		_ = rc.SetWriteDeadline(time.Now().Add(scrapeWriteTimeout))
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+		_, _ = w.Write(buf.Bytes())
 	})
 }
 
@@ -130,12 +142,21 @@ func (c *Counter) Add(v float64, labelValues ...string) {
 	c.mu.Unlock()
 }
 
+type sample struct {
+	key string
+	val float64
+}
+
 func (c *Counter) write(w *bufio.Writer) {
 	c.header(w)
 	c.mu.Lock()
-	defer c.mu.Unlock()
+	snap := make([]sample, 0, len(c.values))
 	for _, k := range sortedKeys(c.values) {
-		fmt.Fprintf(w, "%s%s %s\n", c.name, c.labelPairs(k), formatFloat(c.values[k]))
+		snap = append(snap, sample{key: k, val: c.values[k]})
+	}
+	c.mu.Unlock()
+	for _, s := range snap {
+		fmt.Fprintf(w, "%s%s %s\n", c.name, c.labelPairs(s.key), formatFloat(s.val))
 	}
 }
 
@@ -170,9 +191,13 @@ func (g *Gauge) Reset() {
 func (g *Gauge) write(w *bufio.Writer) {
 	g.header(w)
 	g.mu.Lock()
-	defer g.mu.Unlock()
+	snap := make([]sample, 0, len(g.values))
 	for _, k := range sortedKeys(g.values) {
-		fmt.Fprintf(w, "%s%s %s\n", g.name, g.labelPairs(k), formatFloat(g.values[k]))
+		snap = append(snap, sample{key: k, val: g.values[k]})
+	}
+	g.mu.Unlock()
+	for _, s := range snap {
+		fmt.Fprintf(w, "%s%s %s\n", g.name, g.labelPairs(s.key), formatFloat(s.val))
 	}
 }
 
@@ -214,18 +239,33 @@ func (h *Histogram) Observe(v float64, labelValues ...string) {
 
 func (h *Histogram) write(w *bufio.Writer) {
 	h.header(w)
+	type histSnap struct {
+		key    string
+		counts []uint64
+		count  uint64
+		sum    float64
+	}
 	h.mu.Lock()
-	defer h.mu.Unlock()
+	snap := make([]histSnap, 0, len(h.values))
 	for _, k := range sortedKeys(h.values) {
 		hv := h.values[k]
+		snap = append(snap, histSnap{
+			key:    k,
+			counts: slices.Clone(hv.counts),
+			count:  hv.count,
+			sum:    hv.sum,
+		})
+	}
+	h.mu.Unlock()
+	for _, hv := range snap {
 		var cumulative uint64
 		for i, le := range h.buckets {
 			cumulative += hv.counts[i]
-			fmt.Fprintf(w, "%s_bucket%s %d\n", h.name, h.labelPairs(k, "le", formatFloat(le)), cumulative)
+			fmt.Fprintf(w, "%s_bucket%s %d\n", h.name, h.labelPairs(hv.key, "le", formatFloat(le)), cumulative)
 		}
-		fmt.Fprintf(w, "%s_bucket%s %d\n", h.name, h.labelPairs(k, "le", "+Inf"), hv.count)
-		fmt.Fprintf(w, "%s_sum%s %s\n", h.name, h.labelPairs(k), formatFloat(hv.sum))
-		fmt.Fprintf(w, "%s_count%s %d\n", h.name, h.labelPairs(k), hv.count)
+		fmt.Fprintf(w, "%s_bucket%s %d\n", h.name, h.labelPairs(hv.key, "le", "+Inf"), hv.count)
+		fmt.Fprintf(w, "%s_sum%s %s\n", h.name, h.labelPairs(hv.key), formatFloat(hv.sum))
+		fmt.Fprintf(w, "%s_count%s %d\n", h.name, h.labelPairs(hv.key), hv.count)
 	}
 }
 

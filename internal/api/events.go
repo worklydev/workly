@@ -13,6 +13,10 @@ import (
 // quiet connections (Cloudflare after 100 s).
 const heartbeatInterval = 15 * time.Second
 
+// eventWriteTimeout bounds each SSE write so a stalled or half-open client
+// disconnects promptly instead of blocking goroutines and server shutdown.
+const eventWriteTimeout = 10 * time.Second
+
 // serveEvents streams GET /v1/events: a `change` event whenever the
 // workspace's queues, tasks, schedules or runs change, at most a few a
 // second, so the dashboard refreshes instead of polling. Events carry no
@@ -35,6 +39,7 @@ func serveEvents(hub *live.Hub) http.HandlerFunc {
 		w.WriteHeader(http.StatusOK)
 
 		send := func(s string) bool {
+			_ = rc.SetWriteDeadline(time.Now().Add(eventWriteTimeout))
 			if _, err := io.WriteString(w, s); err != nil {
 				return false
 			}

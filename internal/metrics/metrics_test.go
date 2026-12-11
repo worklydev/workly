@@ -3,8 +3,11 @@ package metrics
 import (
 	"bufio"
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func scrape(t *testing.T, r *Registry) string {
@@ -76,4 +79,67 @@ func TestWrongLabelCountPanics(t *testing.T) {
 		}
 	}()
 	NewRegistry().Counter("c", "C.", "queue").Inc()
+}
+
+type blockingResponseWriter struct {
+	header  http.Header
+	writing chan struct{}
+	release chan struct{}
+}
+
+func (b *blockingResponseWriter) Header() http.Header { return b.header }
+func (b *blockingResponseWriter) WriteHeader(int)     {}
+func (b *blockingResponseWriter) Write(p []byte) (int, error) {
+	select {
+	case b.writing <- struct{}{}:
+	default:
+	}
+	<-b.release
+	return len(p), nil
+}
+
+// TestSlowScrapeDoesNotBlockUpdates verifies that a stalled /metrics HTTP
+// write never holds metric mutexes or blocks hot-path updates.
+func TestSlowScrapeDoesNotBlockUpdates(t *testing.T) {
+	r := NewRegistry()
+	c := r.Counter("tasks_enqueued_total", "Enqueued.", "queue")
+	g := r.Gauge("queue_due", "Due.", "queue")
+	h := r.Histogram("dispatch_lag_seconds", "Lag.", []float64{0.01, 0.1, 1}, "queue")
+	c.Inc("q1")
+	g.Set(5, "q1")
+	h.Observe(0.05, "q1")
+
+	bw := &blockingResponseWriter{
+		header:  http.Header{},
+		writing: make(chan struct{}, 1),
+		release: make(chan struct{}),
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		r.Handler().ServeHTTP(bw, httptest.NewRequest("GET", "/metrics", nil))
+	}()
+
+	select {
+	case <-bw.writing:
+	case <-time.After(5 * time.Second):
+		t.Fatal("scrape did not start writing")
+	}
+
+	updated := make(chan struct{})
+	go func() {
+		defer close(updated)
+		c.Inc("q1")
+		g.Set(6, "q1")
+		h.Observe(0.2, "q1")
+	}()
+	select {
+	case <-updated:
+	case <-time.After(2 * time.Second):
+		close(bw.release)
+		t.Fatal("metric updates blocked on stalled /metrics write")
+	}
+
+	close(bw.release)
+	<-done
 }

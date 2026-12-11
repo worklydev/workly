@@ -417,12 +417,17 @@ func (s *Server) Run(ctx context.Context) error {
 	s.opts.Logger.Info("shutting down")
 	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), s.opts.ShutdownTimeout)
 	defer cancelShutdown()
-	var errs []error
-	for _, srv := range servers {
-		if err := srv.Shutdown(shutdownCtx); err != nil {
-			errs = append(errs, fmt.Errorf("shutdown: %w", err))
-		}
+	errs := make([]error, len(servers))
+	var shutdownWG sync.WaitGroup
+	for i, srv := range servers {
+		shutdownWG.Go(func() {
+			if err := srv.Shutdown(shutdownCtx); err != nil {
+				_ = srv.Close()
+				errs[i] = fmt.Errorf("shutdown: %w", err)
+			}
+		})
 	}
+	shutdownWG.Wait()
 	return errors.Join(errs...)
 }
 

@@ -172,7 +172,7 @@ func (s *Store) TryLead(ctx context.Context) (store.Leader, error) {
 		_, err = conn.Exec(ctx, `LISTEN `+notifyChannel)
 	}
 	if err != nil {
-		conn.Close(context.Background())
+		closeConn(conn)
 		return nil, err
 	}
 
@@ -245,7 +245,11 @@ func (l *leader) Release() {
 	l.cancel()
 	<-l.done
 	l.lostOnce.Do(func() { close(l.lost) })
+	closeConn(l.conn)
+}
+
+func closeConn(conn *pgx.Conn) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	l.conn.Close(ctx)
+	_ = conn.Close(ctx)
 }
