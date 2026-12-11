@@ -1,7 +1,12 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Bell, CircleCheck, RotateCcw } from 'lucide-react';
 import { Link, useNavigate } from 'react-router';
-import { listAlertChannelsOptions, retryFailedTasksMutation } from '../api/@tanstack/react-query.gen';
+import {
+  listAlertChannelsOptions,
+  retryFailedTasksMutation,
+  retryRunMutation,
+  retryWorkflowRunMutation,
+} from '../api/@tanstack/react-query.gen';
 import { EmptyState } from '../components/EmptyState';
 import { ListPager } from '../components/ListControls';
 import { PageHeader } from '../components/PageHeader';
@@ -15,6 +20,8 @@ import {
   useRunFailureGroups,
   useWorkflowFailureGroups,
   type QueueFailureGroup,
+  type RunFailureGroup,
+  type WorkflowFailureGroup,
 } from '../hooks/useFailureGroups';
 import { formatCount, shortId } from '../lib/format';
 import { useFromHere } from '../lib/from';
@@ -75,7 +82,7 @@ function QueueFailures({ failures }: { failures: ReturnType<typeof useQueueFailu
       ) : isPending ? (
         <Muted>Loading…</Muted>
       ) : groups.length === 0 ? (
-        <Muted>No failed tasks in any queue.</Muted>
+        <p className="text-sm text-faint">No failed tasks in any queue.</p>
       ) : (
         <div className="flex flex-col gap-3">
           <Table>
@@ -116,7 +123,7 @@ function ScheduleFailures({ failures }: { failures: ReturnType<typeof useRunFail
       ) : runs.isPending ? (
         <Muted>Loading…</Muted>
       ) : groups.length === 0 ? (
-        <Muted>No failed schedule runs.</Muted>
+        <p className="text-sm text-faint">No failed schedule runs.</p>
       ) : (
         <div className="flex flex-col gap-3">
           <Table>
@@ -127,41 +134,14 @@ function ScheduleFailures({ failures }: { failures: ReturnType<typeof useRunFail
                 <TableHead className="w-full">Error</TableHead>
                 <TableHead>Latest run</TableHead>
                 <TableHead>Last failed</TableHead>
+                <TableHead className="w-0">
+                  <span className="sr-only">Actions</span>
+                </TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
               {list.items.map((g) => (
-                <TableRow key={`${g.schedule}\n${g.error}`}>
-                  <TableCell className="font-medium">
-                    <Link to={`/schedules/${encodeURIComponent(g.schedule)}`}>{g.schedule}</Link>
-                  </TableCell>
-                  <TableCell className="text-right font-mono text-xs">
-                    <Link
-                      to={`/schedules/${encodeURIComponent(g.schedule)}?state=failed`}
-                      className="text-destructive hover:underline"
-                      title="Show the failed runs"
-                    >
-                      {formatCount(g.count)}
-                      {g.more && '+'}
-                    </Link>
-                  </TableCell>
-                  <TableCell className="max-w-0 min-w-48 truncate" title={g.error}>
-                    {g.error || <span className="text-faint">No error recorded</span>}
-                  </TableCell>
-                  <TableCell className="font-mono text-xs whitespace-nowrap text-muted-foreground">
-                    <Link
-                      to={`/runs/${g.latest.id}`}
-                      state={from}
-                      title={g.latest.id}
-                      className="hover:text-foreground hover:underline"
-                    >
-                      {shortId(g.latest.id)}
-                    </Link>
-                  </TableCell>
-                  <TableCell className="text-xs whitespace-nowrap text-muted-foreground">
-                    <RelativeTime iso={g.latest.finished_at ?? g.latest.updated_at} />
-                  </TableCell>
-                </TableRow>
+                <ScheduleFailureRow key={`${g.schedule}\n${g.error}`} group={g} from={from} />
               ))}
             </TableBody>
           </Table>
@@ -183,7 +163,7 @@ function WorkflowFailures({ failures }: { failures: ReturnType<typeof useWorkflo
       ) : runs.isPending ? (
         <Muted>Loading…</Muted>
       ) : groups.length === 0 ? (
-        <Muted>No failed workflow runs.</Muted>
+        <p className="text-sm text-faint">No failed workflow runs.</p>
       ) : (
         <div className="flex flex-col gap-3">
           <Table>
@@ -194,50 +174,127 @@ function WorkflowFailures({ failures }: { failures: ReturnType<typeof useWorkflo
                 <TableHead className="w-full">Error</TableHead>
                 <TableHead>Latest run</TableHead>
                 <TableHead>Last failed</TableHead>
+                <TableHead className="w-0">
+                  <span className="sr-only">Actions</span>
+                </TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
-              {list.items.map((g) => {
-                const workflow = `/workflows/${encodeURIComponent(g.workflow)}`;
-                return (
-                  <TableRow key={`${g.workflow}\n${g.error}`}>
-                    <TableCell className="font-medium">
-                      <Link to={workflow}>{g.workflow}</Link>
-                    </TableCell>
-                    <TableCell className="text-right font-mono text-xs">
-                      <Link
-                        to={`${workflow}?status=failed`}
-                        className="text-destructive hover:underline"
-                        title="Show the failed runs"
-                      >
-                        {formatCount(g.count)}
-                        {g.more && '+'}
-                      </Link>
-                    </TableCell>
-                    <TableCell className="max-w-0 min-w-48 truncate" title={g.error}>
-                      {g.error || <span className="text-faint">No error recorded</span>}
-                    </TableCell>
-                    <TableCell className="font-mono text-xs whitespace-nowrap text-muted-foreground">
-                      <Link
-                        to={`/workflow-runs/${g.latest.id}`}
-                        title={`${g.latest.id}: open it to retry its failed steps`}
-                        className="hover:text-foreground hover:underline"
-                      >
-                        {shortId(g.latest.id)}
-                      </Link>
-                    </TableCell>
-                    <TableCell className="text-xs whitespace-nowrap text-muted-foreground">
-                      <RelativeTime iso={g.latest.finished_at ?? g.latest.created_at} />
-                    </TableCell>
-                  </TableRow>
-                );
-              })}
+              {list.items.map((g) => (
+                <WorkflowFailureRow key={`${g.workflow}\n${g.error}`} group={g} />
+              ))}
             </TableBody>
           </Table>
           <ListPager list={list} noun="errors" />
         </div>
       )}
     </Section>
+  );
+}
+
+function ScheduleFailureRow({ group: g, from }: { group: RunFailureGroup; from: ReturnType<typeof useFromHere> }) {
+  const qc = useQueryClient();
+  const retry = useMutation({ ...retryRunMutation(), onSuccess: () => qc.invalidateQueries() });
+  return (
+    <TableRow>
+      <TableCell className="font-medium">
+        <Link to={`/schedules/${encodeURIComponent(g.schedule)}`}>{g.schedule}</Link>
+      </TableCell>
+      <TableCell className="text-right font-mono text-xs">
+        <Link
+          to={`/schedules/${encodeURIComponent(g.schedule)}?state=failed`}
+          className="text-destructive hover:underline"
+          title="Show the failed runs"
+        >
+          {formatCount(g.count)}
+          {g.more && '+'}
+        </Link>
+      </TableCell>
+      <TableCell className="max-w-0 min-w-48 truncate" title={g.error}>
+        {g.error || <span className="text-faint">No error recorded</span>}
+      </TableCell>
+      <TableCell className="font-mono text-xs whitespace-nowrap text-muted-foreground">
+        <Link
+          to={`/runs/${g.latest.id}`}
+          state={from}
+          title={g.latest.id}
+          className="hover:text-foreground hover:underline"
+        >
+          {shortId(g.latest.id)}
+        </Link>
+      </TableCell>
+      <TableCell className="text-xs whitespace-nowrap text-muted-foreground">
+        <RelativeTime iso={g.latest.finished_at ?? g.latest.updated_at} />
+      </TableCell>
+      <TableCell className="py-0">
+        <span className="flex items-center justify-end gap-2">
+          {retry.error && <span className="text-xs text-destructive">{errorMessage(retry.error)}</span>}
+          <Button
+            variant="ghost"
+            size="sm"
+            title={`Retry ${g.latest.id} with a fresh set of attempts`}
+            disabled={retry.isPending}
+            onClick={() => retry.mutate({ path: { id: g.latest.id } })}
+          >
+            <RotateCcw />
+            {g.count === 1 ? 'Retry' : 'Retry latest'}
+          </Button>
+        </span>
+      </TableCell>
+    </TableRow>
+  );
+}
+
+function WorkflowFailureRow({ group: g }: { group: WorkflowFailureGroup }) {
+  const qc = useQueryClient();
+  const retry = useMutation({ ...retryWorkflowRunMutation(), onSuccess: () => qc.invalidateQueries() });
+  const workflow = `/workflows/${encodeURIComponent(g.workflow)}`;
+  return (
+    <TableRow>
+      <TableCell className="font-medium">
+        <Link to={workflow}>{g.workflow}</Link>
+      </TableCell>
+      <TableCell className="text-right font-mono text-xs">
+        <Link
+          to={`${workflow}?status=failed`}
+          className="text-destructive hover:underline"
+          title="Show the failed runs"
+        >
+          {formatCount(g.count)}
+          {g.more && '+'}
+        </Link>
+      </TableCell>
+      <TableCell className="max-w-0 min-w-48 truncate" title={g.error}>
+        {g.error || <span className="text-faint">No error recorded</span>}
+      </TableCell>
+      <TableCell className="font-mono text-xs whitespace-nowrap text-muted-foreground">
+        <Link
+          to={`/workflow-runs/${g.latest.id}`}
+          title={`${g.latest.id}: open it to inspect its steps`}
+          className="hover:text-foreground hover:underline"
+        >
+          {shortId(g.latest.id)}
+        </Link>
+      </TableCell>
+      <TableCell className="text-xs whitespace-nowrap text-muted-foreground">
+        <RelativeTime iso={g.latest.finished_at ?? g.latest.created_at} />
+      </TableCell>
+      <TableCell className="py-0">
+        <span className="flex items-center justify-end gap-2">
+          {retry.error && <span className="text-xs text-destructive">{errorMessage(retry.error)}</span>}
+          <Button
+            variant="ghost"
+            size="sm"
+            title={`Retry ${g.latest.id}'s failed and skipped steps`}
+            disabled={retry.isPending}
+            onClick={() => retry.mutate({ path: { id: g.latest.id } })}
+          >
+            <RotateCcw />
+            {g.count === 1 ? 'Retry' : 'Retry latest'}
+          </Button>
+        </span>
+      </TableCell>
+    </TableRow>
   );
 }
 

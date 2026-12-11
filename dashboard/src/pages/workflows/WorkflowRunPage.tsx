@@ -12,6 +12,7 @@ import { CodePanel } from '../../components/CodePanel';
 import { CopyButton } from '../../components/CopyButton';
 import { InlineFields } from '../../components/InlineFields';
 import { ConfirmItem, MoreActions } from '../../components/MoreActions';
+import { Notice } from '../../components/Notice';
 import { PageHeader } from '../../components/PageHeader';
 import { ErrorText, Muted } from '../../components/QueryState';
 import { RelativeTime } from '../../components/RelativeTime';
@@ -109,11 +110,16 @@ export function WorkflowRunPage() {
         />
       </div>
       {run.error && (
-        <p className="text-sm text-muted-foreground">
-          <span className={run.status === 'failed' ? 'text-destructive' : undefined}>{run.error}</span>
-          {run.status === 'failed' &&
-            ' Steps not yet started were skipped; requests already in flight finished. Retry the run to run them once the cause is fixed.'}
-        </p>
+        <Notice
+          tone={run.status === 'failed' ? 'danger' : 'warning'}
+          detail={
+            run.status === 'failed'
+              ? 'Steps not yet started were skipped; requests already in flight finished. Retry the run to run them once the cause is fixed.'
+              : undefined
+          }
+        >
+          {run.error}
+        </Notice>
       )}
       <Section title="Steps">
         <WorkflowDag
@@ -138,13 +144,11 @@ export function WorkflowRunPage() {
         </Section>
       )}
       <StepTable run={run} now={now} />
-      <Section title="Input">
-        {run.input === undefined ? (
-          <Muted>No input.</Muted>
-        ) : (
+      {run.input !== undefined && (
+        <Section title="Input">
           <CodePanel>{JSON.stringify(run.input, null, 2)}</CodePanel>
-        )}
-      </Section>
+        </Section>
+      )}
     </>
   );
 }

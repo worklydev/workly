@@ -83,7 +83,7 @@ function ScheduleList({ schedules }: { schedules: Schedule[] }) {
   return (
     <div className="flex flex-col gap-3">
       <div className="flex flex-wrap items-end justify-between gap-3">
-        <Tabs value={view} onValueChange={(v) => setView(v as View)}>
+        <Tabs value={view} onValueChange={(v) => setView(v as View)} className="flex-1">
           <TabsList>
             <TabsTab value="overview">Overview</TabsTab>
             <TabsTab value="list">List</TabsTab>
@@ -149,7 +149,7 @@ function ScheduleTable({ schedules }: { schedules: Schedule[] }) {
               {s.last_run ? (
                 <span className="flex items-center gap-2 text-xs text-muted-foreground">
                   <TaskStateBadge state={s.last_run.state} />
-                  <RelativeTime iso={s.last_run.scheduled_for} />
+                  <RelativeTime iso={s.last_run.finished_at ?? s.last_run.scheduled_for} />
                 </span>
               ) : (
                 <span className="text-xs text-faint">never</span>

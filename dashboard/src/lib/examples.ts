@@ -59,6 +59,59 @@ const task = await workly.tasks.enqueue('hello', {
   ];
 }
 
+/** Creating a group, enqueueing tasks into it, and closing it for its callback. */
+export function groupExamples(e: Examples): CodeTab[] {
+  const auth = e.apiKey ? `\n  -H "Authorization: Bearer $WORKLY_API_KEY" \\` : '';
+  return [
+    {
+      label: 'Python',
+      lang: 'python',
+      code: `# pip install workly
+from workly import Workly
+
+workly = Workly()  ${env(e, '#')}
+group = workly.groups.enqueue(
+    "hello",
+    [
+        {"url": "${e.echoUrl}", "payload": {"item": 1}},
+        {"url": "${e.echoUrl}", "payload": {"item": 2}},
+    ],
+    name="hello",
+    on_complete={"url": "${e.echoUrl}"},
+)`,
+    },
+    {
+      label: 'Node',
+      lang: 'typescript',
+      code: `// npm install @worklydev/sdk
+import { Workly } from '@worklydev/sdk';
+
+const workly = new Workly(); ${env(e, '//')}
+const group = await workly.groups.enqueue(
+  'hello',
+  [
+    { url: '${e.echoUrl}', payload: { item: 1 } },
+    { url: '${e.echoUrl}', payload: { item: 2 } },
+  ],
+  { name: 'hello', onComplete: { url: '${e.echoUrl}' } },
+);`,
+    },
+    {
+      label: 'curl',
+      lang: 'bash',
+      code: `group=$(curl -s -X POST ${e.apiUrl}/v1/groups \\${auth}
+  -H 'Content-Type: application/json' \\
+  -d '{"name": "hello", "on_complete": {"url": "${e.echoUrl}"}}' | jq -r .id)
+
+curl -X POST ${e.apiUrl}/v1/queues/hello/tasks \\${auth}
+  -H 'Content-Type: application/json' \\
+  -d "{\\"url\\": \\"${e.echoUrl}\\", \\"group_id\\": \\"$group\\"}"
+
+curl -X POST ${e.apiUrl}/v1/groups/$group/close${e.apiKey ? ' \\\n  -H "Authorization: Bearer $WORKLY_API_KEY"' : ''}`,
+    },
+  ];
+}
+
 /** A queue's limits in workly.yaml: queues are created on first enqueue, and configured here. */
 export const QUEUE_YAML = `version: 1
 

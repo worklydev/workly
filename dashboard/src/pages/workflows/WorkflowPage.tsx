@@ -56,7 +56,7 @@ export function WorkflowPage() {
             </span>
           }
         >
-          <Button variant="default" onClick={() => setTriggering(true)}>
+          <Button onClick={() => setTriggering(true)}>
             <Play />
             Run now
           </Button>

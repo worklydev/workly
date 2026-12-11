@@ -52,11 +52,11 @@ export function WeekOverview({ schedules }: { schedules: Schedule[] }) {
 
   return (
     // Fixed columns: the days share what's left equally and their text wraps, so a week fits the page.
-    <Table className="min-w-[50rem] table-fixed">
+    <Table className="min-w-[56rem] table-fixed">
       <TableHeader>
         <TableRow>
-          <TableHead className="w-[22%]">Schedule</TableHead>
-          <TableHead className={cn('w-[15%]', GRID)} title="Times are in each schedule's own timezone">
+          <TableHead className="w-[26%]">Schedule</TableHead>
+          <TableHead className={cn('w-[22%]', GRID)} title="Times are in each schedule's own timezone">
             When
           </TableHead>
           {DAYS.map((d, i) => (

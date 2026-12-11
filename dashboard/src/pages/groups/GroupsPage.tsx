@@ -1,17 +1,20 @@
 import { Stale } from '../../components/Stale';
 import { keepPreviousData, useInfiniteQuery } from '@tanstack/react-query';
+import { ArrowUpRight } from 'lucide-react';
 import { Link, useNavigate, useSearchParams } from 'react-router';
 import { listGroupsInfiniteOptions } from '../../api/@tanstack/react-query.gen';
 import type { Group, GroupStatus, ListGroupsData } from '../../api';
-import { CodePanel } from '../../components/CodePanel';
+import { CodeTabs } from '../../components/CodeTabs';
 import { CursorPager } from '../../components/ListControls';
 import { PageHeader } from '../../components/PageHeader';
 import { ErrorText, Muted } from '../../components/QueryState';
 import { RelativeTime } from '../../components/RelativeTime';
 import { GroupStatusBadge } from '../../components/states';
+import { useSlots } from '../../context';
 import { useCursorPages } from '../../hooks/useCursorPages';
 import { PAGE_SIZE } from '../../hooks/useListPage';
 import { LIVE } from '../../lib/api';
+import { defaultExamples, DOCS, groupExamples } from '../../lib/examples';
 import { groupPaging, type GroupPages } from '../../lib/groups';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '../../primitives/table';
 import { Tabs, TabsList, TabsTab } from '../../primitives/tabs';
@@ -129,20 +132,45 @@ function GroupName({ group: g }: { group: Group }) {
 }
 
 function GettingStarted() {
-  const origin = window.location.origin;
+  const e = useSlots().examples ?? defaultExamples();
   return (
-    <div className="flex max-w-2xl flex-col gap-3">
-      <p className="text-muted-foreground">
-        No groups yet. Create one, enqueue tasks into it with <span className="font-mono text-xs">group_id</span>, then
-        close it. When its tasks have all finished, Workly enqueues its callback with how they went:
-      </p>
-      <CodePanel title="Terminal">
-        {`group=$(curl -s -X POST ${origin}/v1/groups -H 'Content-Type: application/json' \\
-  -d '{"name": "hello", "on_complete": {"url": "${origin}/_dev/echo"}}' | jq -r .id)
-curl -X POST ${origin}/v1/queues/hello/tasks -H 'Content-Type: application/json' \\
-  -d "{\\"url\\": \\"${origin}/_dev/echo\\", \\"group_id\\": \\"$group\\"}"
-curl -X POST ${origin}/v1/groups/$group/close`}
-      </CodePanel>
+    <div className="flex max-w-3xl flex-col gap-5">
+      <div className="flex flex-col gap-1">
+        <h3 className="font-medium">No groups yet</h3>
+        <p className="text-sm text-muted-foreground">
+          Create a group, enqueue tasks into it with <span className="font-mono text-xs">group_id</span>, then close it.
+          When its tasks have all finished, Workly enqueues its callback with how they went.
+        </p>
+      </div>
+      {e.setup && <div className="text-sm text-muted-foreground">{e.setup}</div>}
+      <div className="flex flex-col gap-2">
+        <CodeTabs tabs={groupExamples(e)} />
+        {!e.apiKey && (
+          <p className="text-xs text-faint">
+            The echo endpoint answers any request; it's there with <span className="font-mono">workly dev</span>.
+          </p>
+        )}
+      </div>
+      <div className="flex flex-wrap gap-x-5 gap-y-1 text-sm">
+        <a
+          href={`${DOCS}/groups/`}
+          target="_blank"
+          rel="noreferrer"
+          className="inline-flex items-center gap-1 text-muted-foreground underline decoration-border underline-offset-4 hover:text-foreground hover:decoration-foreground"
+        >
+          Task groups
+          <ArrowUpRight className="size-3.5" />
+        </a>
+        <a
+          href={`${DOCS}/callbacks/`}
+          target="_blank"
+          rel="noreferrer"
+          className="inline-flex items-center gap-1 text-muted-foreground underline decoration-border underline-offset-4 hover:text-foreground hover:decoration-foreground"
+        >
+          Callbacks
+          <ArrowUpRight className="size-3.5" />
+        </a>
+      </div>
     </div>
   );
 }
