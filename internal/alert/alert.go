@@ -16,9 +16,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/mail"
+	"net/url"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/worklydev/workly/internal/store"
@@ -59,13 +62,33 @@ func ParseTarget(typ store.AlertChannelType, target string) (string, error) {
 		}
 		return target, nil
 	case store.AlertSlack:
-		if !strings.HasPrefix(target, SlackPrefix) || len(target) == len(SlackPrefix) || strings.ContainsAny(target, " \r\n") {
+		if !validSlackWebhookURL(target) {
 			return "", fmt.Errorf("a Slack channel takes an incoming webhook URL, starting with %s", SlackPrefix)
 		}
 		return target, nil
 	default:
 		return "", fmt.Errorf("unknown channel type %q", typ)
 	}
+}
+
+const maxSlackURLLength = 2048
+
+func validSlackWebhookURL(target string) bool {
+	if !strings.HasPrefix(target, SlackPrefix) || len(target) <= len(SlackPrefix) || len(target) > maxSlackURLLength {
+		return false
+	}
+	for i := range len(target) {
+		if target[i] <= ' ' || target[i] == 0x7f {
+			return false
+		}
+	}
+	u, err := url.Parse(target)
+	if err != nil {
+		return false
+	}
+	return u.Scheme == "https" && u.Host == "hooks.slack.com" &&
+		u.User == nil && u.Opaque == "" && u.RawQuery == "" && u.Fragment == "" &&
+		len(u.Path) > 1
 }
 
 // Masked returns a channel's target to show: a Slack webhook URL is a
@@ -76,11 +99,14 @@ func Masked(c store.AlertChannel) string {
 	}
 	const keep = 4
 	rest := strings.TrimPrefix(c.Target, SlackPrefix)
-	path, _, _ := strings.Cut(rest, "/")
-	if len(rest) <= len(path)+1+keep {
+	path, after, hasSlash := strings.Cut(rest, "/")
+	if !hasSlash {
+		return SlackPrefix + "…"
+	}
+	if len(after) <= keep {
 		return SlackPrefix + path + "/…"
 	}
-	return SlackPrefix + path + "/…" + rest[len(rest)-keep:]
+	return SlackPrefix + path + "/…" + after[len(after)-keep:]
 }
 
 // Message is an alert, written for both kinds of channel.
@@ -103,13 +129,25 @@ type Sender struct {
 	Links Links
 }
 
+// DialControl vets an outbound webhook connection's resolved address before
+// it is made; see net.Dialer.Control.
+type DialControl = func(network, address string, c syscall.RawConn) error
+
 // NewSender returns a Sender with a client fit for Slack webhooks.
-func NewSender(mailer Mailer, links Links) *Sender {
+func NewSender(mailer Mailer, links Links, dialControl ...DialControl) *Sender {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	if len(dialControl) > 0 && dialControl[0] != nil {
+		dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second, Control: dialControl[0]}
+		tr.DialContext = dialer.DialContext
+		// A proxy would connect on our behalf, out of dialControl's sight.
+		tr.Proxy = nil
+	}
 	return &Sender{
 		Mailer: mailer,
 		Links:  links,
 		Client: &http.Client{
-			Timeout: 10 * time.Second,
+			Timeout:   10 * time.Second,
+			Transport: tr,
 			CheckRedirect: func(*http.Request, []*http.Request) error {
 				return http.ErrUseLastResponse
 			},
@@ -147,17 +185,13 @@ func (s *Sender) postSlack(ctx context.Context, url, text string) error {
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
-		return err
+		return fmt.Errorf("invalid Slack webhook URL: %w", stripURLError(err))
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := s.Client.Do(req)
 	if err != nil {
 		// The error includes the URL, which is a secret.
-		var urlErr interface{ Unwrap() error }
-		if errors.As(err, &urlErr) {
-			err = urlErr.Unwrap()
-		}
-		return fmt.Errorf("Slack didn't answer: %w", err)
+		return fmt.Errorf("Slack didn't answer: %w", stripURLError(err))
 	}
 	defer resp.Body.Close()
 	reply, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<10))
@@ -166,4 +200,13 @@ func (s *Sender) postSlack(ctx context.Context, url, text string) error {
 		return fmt.Errorf("Slack answered %s: %s", resp.Status, strings.TrimSpace(string(reply)))
 	}
 	return nil
+}
+
+// stripURLError unwraps *url.Error so webhook URL secrets never appear in errors.
+func stripURLError(err error) error {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return urlErr.Err
+	}
+	return err
 }

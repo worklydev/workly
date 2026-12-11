@@ -281,15 +281,26 @@ Payloads, headers, response bodies and error messages come from the application'
 	return b.String()
 }
 
-// sameOrigin reports whether a request has no Origin header, or one that
-// matches the host it was sent to.
+// sameOrigin reports whether a request is safe from cross-origin browser calls:
+// non-browser clients omit Origin and Sec-Fetch-Site; browser requests must
+// carry a same-origin Sec-Fetch-Site (if set) and an Origin matching r.Host
+// (and https when served over TLS).
 func sameOrigin(r *http.Request) bool {
+	if sfs := r.Header.Get("Sec-Fetch-Site"); sfs != "" && sfs != "same-origin" && sfs != "none" {
+		return false
+	}
 	origin := r.Header.Get("Origin")
 	if origin == "" {
 		return true
 	}
 	u, err := url.Parse(origin)
-	return err == nil && strings.EqualFold(u.Host, r.Host)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return false
+	}
+	if r.TLS != nil && u.Scheme != "https" {
+		return false
+	}
+	return strings.EqualFold(u.Host, r.Host)
 }
 
 func cmpID(id json.RawMessage) json.RawMessage {

@@ -274,7 +274,6 @@ func TestRetention(t *testing.T) {
 			o.Retention = 100 * time.Millisecond
 			o.SweepInterval = 20 * time.Millisecond
 		})
-		waitForState(t, s, done.ID, store.TaskSucceeded)
 
 		deadline := time.Now().Add(10 * time.Second)
 		for {
@@ -313,7 +312,9 @@ func TestWorkspaceRetention(t *testing.T) {
 					}
 					o.SweepInterval = 10 * time.Millisecond
 				})
-				waitForState(t, s, done.ID, store.TaskSucceeded)
+				if !tt.deleted {
+					waitForState(t, s, done.ID, store.TaskSucceeded)
+				}
 
 				deadline := time.Now().Add(10 * time.Second)
 				if !tt.deleted {

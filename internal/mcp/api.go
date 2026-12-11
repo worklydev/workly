@@ -60,7 +60,7 @@ func (c apiClient) doStatus(ctx context.Context, method, path string, query url.
 
 	rec := &recorder{header: http.Header{}, status: http.StatusOK}
 	c.h.ServeHTTP(rec, req)
-	if rec.status >= 400 {
+	if rec.status < 200 || rec.status >= 300 {
 		var e struct {
 			Error struct {
 				Code    string `json:"code"`

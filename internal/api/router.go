@@ -76,6 +76,7 @@ func NewHandler(opts Options) http.Handler {
 	}
 	handlers := Handlers{
 		Store:              opts.Store,
+		Logger:             opts.Logger,
 		AutoCreateQueues:   opts.AutoCreateQueues,
 		MaxPayloadBytes:    opts.MaxPayloadBytes,
 		Metrics:            opts.Metrics,
@@ -114,7 +115,7 @@ func NewHandler(opts Options) http.Handler {
 		},
 	})
 
-	mux.Handle("GET /v1/events", serveEvents(opts.Live))
+	mux.Handle("GET /v1/events", serveEvents(opts.Live, newEventLimiter()))
 	// Unknown API paths get a JSON 404 rather than the dashboard.
 	mux.HandleFunc("/v1/", func(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "no such endpoint: "+r.Method+" "+r.URL.Path)
@@ -143,11 +144,20 @@ func NewHandler(opts Options) http.Handler {
 
 	var h http.Handler = mux
 	h = resolveWorkspace(opts.Resolver, opts.MCPResourceMetadata, h)
+	h = crossOriginProtection(h)
 	h = limitBody(opts.MaxPayloadBytes+requestOverhead, h)
 	h = securityHeaders(h)
 	h = logRequests(opts.Logger, h)
 	h = recoverPanics(opts.Logger, h)
 	return h
+}
+
+func crossOriginProtection(next http.Handler) http.Handler {
+	p := http.NewCrossOriginProtection()
+	p.SetDenyHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeError(w, http.StatusForbidden, "forbidden", "cross-origin requests are not allowed")
+	}))
+	return p.Handler(next)
 }
 
 func newError(code, message string) Error {
@@ -221,6 +231,9 @@ func securityHeaders(next http.Handler) http.Handler {
 		h.Set("X-Frame-Options", "DENY")
 		h.Set("Content-Security-Policy", "frame-ancestors 'none'")
 		h.Set("Referrer-Policy", "same-origin")
+		if scoped(r.URL.Path) {
+			h.Set("Cache-Control", "no-store")
+		}
 		next.ServeHTTP(w, r)
 	})
 }

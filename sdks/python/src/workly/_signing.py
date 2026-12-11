@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import math
 import os
 import time
 from collections.abc import Mapping
@@ -51,27 +52,31 @@ def verify_signature(
     """
     if secret is None:
         secret = os.environ.get("WORKLY_SIGNING_SECRET")
-        if not secret:
-            raise ValueError("pass secret or set WORKLY_SIGNING_SECRET")
+    if not secret:
+        raise ValueError("pass secret or set WORKLY_SIGNING_SECRET")
 
     signature = _header(headers, HEADER_SIGNATURE)
     timestamp = _header(headers, HEADER_TIMESTAMP)
-    try:
-        ts = int(timestamp or "")
-    except ValueError:
-        raise SignatureVerificationError("missing or malformed signature headers") from None
-    if not signature:
+    if not signature or not timestamp or not timestamp.isascii() or not timestamp.isdigit():
         raise SignatureVerificationError("missing or malformed signature headers")
+    ts = int(timestamp)
 
     if tolerance is not None:
         seconds = tolerance.total_seconds() if isinstance(tolerance, timedelta) else tolerance
-        if seconds > 0 and abs(time.time() - ts) > seconds:
-            raise SignatureVerificationError("timestamp outside tolerance")
+        if math.isnan(seconds) or seconds < 0:
+            raise ValueError("tolerance must not be negative")
+        if seconds > 0:
+            try:
+                age = abs(time.time() - ts)
+            except OverflowError:
+                raise SignatureVerificationError("timestamp outside tolerance") from None
+            if age > seconds:
+                raise SignatureVerificationError("timestamp outside tolerance")
 
     want = _mac(_bytes(secret), ts, _bytes(body))
     for part in signature.split(","):
-        scheme, _, value = part.strip().partition("=")
-        if scheme != "v1":
+        scheme, sep, value = part.strip().partition("=")
+        if not sep or scheme != "v1" or len(value) != 64:
             continue
         try:
             got = bytes.fromhex(value)

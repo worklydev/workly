@@ -60,6 +60,17 @@ func (s *Store) taskOrder(f store.TaskFilter) (taskOrder, error) {
 	return o, nil
 }
 
+var (
+	// Postgres TIMESTAMPTZ accepts years 4713 BC..294276 AD; bounding cursors
+	// to 0001..9999 avoids out-of-range DB errors on crafted cursor values.
+	minCursorMicros = time.Date(1, 1, 1, 0, 0, 0, 0, time.UTC).UnixMicro()
+	maxCursorMicros = time.Date(9999, 12, 31, 23, 59, 59, 999999000, time.UTC).UnixMicro()
+)
+
+func (o taskOrder) isTime() bool {
+	return o.sort == store.SortRunAt || o.sort == store.SortLastAttempt
+}
+
 // clause returns the ORDER BY clause and, for a cursor, the condition that
 // continues after it.
 func (o taskOrder) clause(cursor string) (where string, args []any, orderBy string, err error) {
@@ -74,6 +85,9 @@ func (o taskOrder) clause(cursor string) (where string, args []any, orderBy stri
 	}
 	if cursor == "" {
 		return "", nil, orderBy, nil
+	}
+	if strings.ContainsRune(cursor, 0) {
+		return "", nil, "", store.ErrInvalidCursor
 	}
 	if o.expr == "" {
 		// A bare task ID, as cursors were before tasks could be sorted.
@@ -106,11 +120,14 @@ func (o taskOrder) decode(cursor string) (v int64, id string, err error) {
 	}
 	parts := strings.Split(string(raw), "|")
 	if len(parts) != 4 || parts[0] != string(o.sort) || parts[1] != strconv.FormatBool(o.asc) ||
-		!strings.HasPrefix(parts[3], "task_") {
+		!strings.HasPrefix(parts[3], "task_") || strings.ContainsRune(parts[3], 0) {
 		return 0, "", store.ErrInvalidCursor
 	}
 	v, err = strconv.ParseInt(parts[2], 10, 64)
 	if err != nil {
+		return 0, "", store.ErrInvalidCursor
+	}
+	if o.isTime() && (v < minCursorMicros || v > maxCursorMicros) {
 		return 0, "", store.ErrInvalidCursor
 	}
 	return v, parts[3], nil

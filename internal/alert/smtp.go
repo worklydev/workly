@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"mime"
 	"mime/quotedprintable"
@@ -34,6 +35,11 @@ type SMTP struct {
 func NewSMTP(rawURL, from string) (*SMTP, error) {
 	u, err := url.Parse(rawURL)
 	if err != nil {
+		// Unwrap *url.Error so SMTP credentials never appear in startup errors.
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			err = urlErr.Err
+		}
 		return nil, fmt.Errorf("SMTP URL: %w", err)
 	}
 	s := &SMTP{}
@@ -80,7 +86,12 @@ func (s *SMTP) Send(ctx context.Context, _ workspace.ID, e Email) error {
 	var d net.Dialer
 	rawConn, err := d.DialContext(ctx, "tcp", s.host)
 	if err != nil {
-		return err
+		// Hide the internal SMTP host/IP from API error messages.
+		var opErr *net.OpError
+		if errors.As(err, &opErr) {
+			return fmt.Errorf("could not connect to SMTP server: %w", opErr.Err)
+		}
+		return fmt.Errorf("could not connect to SMTP server: %w", err)
 	}
 	// Interrupt any blocked SMTP/TLS read or write immediately if ctx is
 	// cancelled after dialing (e.g. client disconnect or server shutdown).

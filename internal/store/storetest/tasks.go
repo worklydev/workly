@@ -2,6 +2,7 @@ package storetest
 
 import (
 	"cmp"
+	"encoding/base64"
 	"errors"
 	"reflect"
 	"slices"
@@ -521,6 +522,35 @@ func testFinishAttempts(t *testing.T, open func() store.Store) {
 	if got := get(t, s, running); got.State != store.TaskRunning {
 		t.Fatalf("task after a failed FinishAttempts = %q, want running", got.State)
 	}
+
+	// A batch with a stale attempt #1 and the live retry attempt #2 for
+	// the same task must report ErrLeaseLost for #1 and succeed for #2.
+	dup := claim(t, s, mustCreate(t, s, workspace.Default, store.NewTask{Queue: "dup-attempt"}))
+	first := result(workspace.Default, dup, 1, store.TaskPending)
+	first.RunAt = time.Now().Add(-time.Second)
+	if _, err := s.FinishAttempts(ctx, []store.FinishedAttempt{first}); err != nil {
+		t.Fatalf("FinishAttempts first attempt: %v", err)
+	}
+	dup = claim(t, s, dup)
+	if dup.AttemptCount != 2 {
+		t.Fatalf("attempt count after retry claim = %d, want 2", dup.AttemptCount)
+	}
+	dupOut, err := s.FinishAttempts(ctx, []store.FinishedAttempt{
+		result(workspace.Default, dup, 1, store.TaskFailed),
+		result(workspace.Default, dup, 2, store.TaskSucceeded),
+	})
+	if err != nil {
+		t.Fatalf("FinishAttempts duplicate task: %v", err)
+	}
+	if !errors.Is(dupOut[0].Err, store.ErrLeaseLost) {
+		t.Fatalf("stale attempt #1 outcome = %+v, want ErrLeaseLost", dupOut[0])
+	}
+	if dupOut[1].Err != nil || dupOut[1].State != store.TaskSucceeded {
+		t.Fatalf("live attempt #2 outcome = %+v, want succeeded", dupOut[1])
+	}
+	if got := get(t, s, dup); got.State != store.TaskSucceeded {
+		t.Fatalf("task state = %q, want succeeded", got.State)
+	}
 }
 
 func taskIDs(tasks []store.Task) []string {
@@ -642,11 +672,23 @@ func testListTasksSorted(t *testing.T, open func() store.Store) {
 		{Queue: "emails", Sort: store.SortRunAt, Ascending: true, Cursor: next},
 		{Queue: "emails", Sort: store.SortAttempts, Cursor: next},
 		{Queue: "emails", Cursor: next},
+		{Queue: "emails", Cursor: "task_abc\x00def"},
 		{Queue: "emails", Sort: store.SortRunAt, Cursor: "garbage"},
+		// Out-of-range Unix microseconds (> year 9999) must return ErrInvalidCursor, not a DB error.
+		{Queue: "emails", Sort: store.SortRunAt, Cursor: base64.RawURLEncoding.EncodeToString([]byte("run_at|false|9223372036854775807|task_01"))},
 	} {
 		if _, _, err := s.ListTasks(ctx, ws, f); !errors.Is(err, store.ErrInvalidCursor) {
 			t.Errorf("ListTasks(%+v) err = %v, want ErrInvalidCursor", f, err)
 		}
+	}
+	if _, _, err := s.ListGroups(ctx, ws, store.GroupFilter{Limit: 10, Cursor: "grp_\x00"}); !errors.Is(err, store.ErrInvalidCursor) {
+		t.Errorf("ListGroups(NUL cursor) = %v, want ErrInvalidCursor", err)
+	}
+	if _, _, err := s.ListRuns(ctx, ws, store.RunFilter{Limit: 10, Cursor: "run_\x00"}); !errors.Is(err, store.ErrInvalidCursor) {
+		t.Errorf("ListRuns(NUL cursor) = %v, want ErrInvalidCursor", err)
+	}
+	if _, _, err := s.ListWorkflowRuns(ctx, ws, store.WorkflowRunFilter{Limit: 10, Cursor: "wfr_\x00"}); !errors.Is(err, store.ErrInvalidCursor) {
+		t.Errorf("ListWorkflowRuns(NUL cursor) = %v, want ErrInvalidCursor", err)
 	}
 }
 

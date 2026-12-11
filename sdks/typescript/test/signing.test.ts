@@ -50,6 +50,10 @@ describe('secret from the environment', () => {
   test('unset', async () => {
     await assert.rejects(verifySignature('hello', await sign('hello', 'secret')), /WORKLY_SIGNING_SECRET/);
   });
+
+  test('empty explicit secret', async () => {
+    await assert.rejects(verifySignature('hello', await sign('hello', 'secret'), ''), /WORKLY_SIGNING_SECRET/);
+  });
 });
 
 test('tolerance', async () => {
@@ -59,6 +63,8 @@ test('tolerance', async () => {
   await verifySignature('hello', old, 'secret', { toleranceSeconds: 0 });
   const future = await sign('hello', 'secret', NOW + 6 * 60);
   await assert.rejects(verifySignature('hello', future, 'secret'), /tolerance/);
+  await assert.rejects(verifySignature('hello', old, 'secret', { toleranceSeconds: -1 }), /toleranceSeconds/);
+  await assert.rejects(verifySignature('hello', old, 'secret', { toleranceSeconds: Number.NaN }), /toleranceSeconds/);
 });
 
 describe('invalid', () => {
@@ -78,6 +84,17 @@ describe('invalid', () => {
     headers['Workly-Signature'] = headers['Workly-Signature']!.replace('v1=', 'v0=');
     await assert.rejects(verifySignature('hello', headers, 'secret'), /does not match/);
   });
+
+  test('trailing equals suffix rejected', async () => {
+    const headers = await sign('hello', 'secret');
+    headers['Workly-Signature'] = `${headers['Workly-Signature']!}=extra`;
+    await assert.rejects(verifySignature('hello', headers, 'secret'), /does not match/);
+  });
+
+  test('empty hex rejected', async () => {
+    const headers = { 'Workly-Timestamp': String(NOW), 'Workly-Signature': 'v1=,v1=' };
+    await assert.rejects(verifySignature('hello', headers, 'secret'), /does not match/);
+  });
 });
 
 describe('malformed', () => {
@@ -87,6 +104,7 @@ describe('malformed', () => {
     { 'Workly-Signature': 'v1=00' },
     { 'Workly-Timestamp': 'soon', 'Workly-Signature': 'v1=00' },
     { 'Workly-Timestamp': '1e9', 'Workly-Signature': 'v1=00' },
+    { 'Workly-Timestamp': '9'.repeat(400), 'Workly-Signature': 'v1=00' },
   ]) {
     test(JSON.stringify(headers), async () => {
       await assert.rejects(verifySignature('hello', headers, 'secret'), /missing or malformed/);

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
@@ -13,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -34,6 +36,10 @@ func TestParseTarget(t *testing.T) {
 		{store.AlertEmail, "ops@example.com\r\nBcc: x@example.com", ""},
 		{store.AlertSlack, "https://hooks.slack.com/services/T0/B0/abc", "https://hooks.slack.com/services/T0/B0/abc"},
 		{store.AlertSlack, "https://hooks.slack.com/", ""},
+		{store.AlertSlack, "https://hooks.slack.com/services/T0\tB0/abc", ""},
+		{store.AlertSlack, "https://hooks.slack.com/services/T0/B0/abc?foo=bar", ""},
+		{store.AlertSlack, "https://hooks.slack.com/services/T0/B0/abc#frag", ""},
+		{store.AlertSlack, "https://hooks.slack.com/services/" + strings.Repeat("a", 2048), ""},
 		{store.AlertSlack, "https://hooks.slack.com.evil.test/services/x", ""},
 		{store.AlertSlack, "http://hooks.slack.com/services/x", ""},
 		{store.AlertSlack, "https://example.com/hook", ""},
@@ -57,6 +63,8 @@ func TestMasked(t *testing.T) {
 			"https://hooks.slack.com/services/…1234"},
 		{store.AlertChannel{Type: store.AlertSlack, Target: "https://hooks.slack.com/services/ab"},
 			"https://hooks.slack.com/services/…"},
+		{store.AlertChannel{Type: store.AlertSlack, Target: "https://hooks.slack.com/secret-without-slash"},
+			"https://hooks.slack.com/…"},
 	}
 	for _, tt := range tests {
 		if got := Masked(tt.c); got != tt.want {
@@ -150,8 +158,51 @@ func TestSlack(t *testing.T) {
 		t.Fatalf("Send to nowhere = %v; want an error without the URL", err)
 	}
 
+	// Malformed URLs must not echo the webhook secret either.
+	bad := store.AlertChannel{Type: store.AlertSlack, Target: SlackPrefix + "services/T0/%ZZ/supersecret"}
+	if err := s.Send(t.Context(), bad, Message{Slack: "hi"}); err == nil || strings.Contains(err.Error(), "supersecret") {
+		t.Fatalf("Send to malformed URL = %v; want an error without the secret", err)
+	}
+
+	// DialControl must be applied to the Slack client and disable env proxies.
+	var dialed bool
+	blocked := NewSender(nil, "", func(network, address string, _ syscall.RawConn) error {
+		dialed = true
+		return errors.New("blocked by policy")
+	})
+	if tr, ok := blocked.Client.Transport.(*http.Transport); !ok || tr.Proxy != nil {
+		t.Fatalf("expected custom transport with Proxy=nil when DialControl is set")
+	}
+	local := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer local.Close()
+	if err := blocked.Send(t.Context(), store.AlertChannel{Type: store.AlertSlack, Target: local.URL}, Message{Slack: "hi"}); err == nil || !dialed {
+		t.Fatalf("Send with DialControl = %v (dialed=%v), want policy error", err, dialed)
+	}
+
 	if err := s.Send(t.Context(), store.AlertChannel{Type: store.AlertEmail, Target: "a@example.com"}, Message{}); err != ErrNoMailer {
 		t.Fatalf("email without a mailer = %v", err)
+	}
+}
+
+func TestSMTPSecretAndHostRedaction(t *testing.T) {
+	if _, err := NewSMTP("smtp://user:supersecret@host:badport", "ops@example.com"); err == nil || strings.Contains(err.Error(), "supersecret") {
+		t.Fatalf("NewSMTP parse error leaked secret: %v", err)
+	}
+	// Reserve and close a port so Dial fails immediately.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	ln.Close()
+	m, err := NewSMTP("smtp://"+addr, "ops@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Send(t.Context(), workspace.Default, Email{To: "to@example.com", Subject: "s", Text: "b"}); err == nil || strings.Contains(err.Error(), addr) {
+		t.Fatalf("SMTP.Send error = %v; want error without internal host %s", err, addr)
 	}
 }
 
