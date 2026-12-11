@@ -9,12 +9,14 @@ import {
   ListChecks,
   Plus,
   Search,
+  Workflow,
   type LucideIcon,
 } from 'lucide-react';
 import { useNavigate } from 'react-router';
 import { cn } from 'cn';
-import { listQueuesOptions, listSchedulesOptions } from '../api/@tanstack/react-query.gen';
+import { listQueuesOptions, listSchedulesOptions, listWorkflowsOptions } from '../api/@tanstack/react-query.gen';
 import { useSlots } from '../context';
+import { isSystemQueue } from '../lib/queues';
 import { EditPolicy } from '../pages/queues/EditPolicy';
 import { EditSchedule } from '../pages/schedules/EditSchedule';
 import { Button } from '../primitives/button';
@@ -84,12 +86,16 @@ function Palette({ onClose, onCreate }: { onClose: () => void; onCreate: (what: 
   const listRef = useRef<HTMLDivElement>(null);
   const queues = useQuery(listQueuesOptions());
   const schedules = useQuery(listSchedulesOptions());
+  const workflows = useQuery(listWorkflowsOptions());
 
   const go = (to: string) => () => {
     onClose();
     navigate(to);
   };
   const q = query.trim();
+  const sortedQueues = [...(queues.data?.queues ?? [])].sort(
+    (a, b) => Number(isSystemQueue(a.name)) - Number(isSystemQueue(b.name)) || a.name.localeCompare(b.name),
+  );
   const items = filter(
     [
       ...[...ITEMS, ...nav].map((p) => ({
@@ -99,15 +105,18 @@ function Palette({ onClose, onCreate }: { onClose: () => void; onCreate: (what: 
         icon: p.icon,
         run: go(p.to),
       })),
-      ...(queues.data?.queues ?? []).map((x) => ({
-        key: `queue:${x.name}`,
-        group: 'Queues',
-        label: x.name,
-        hint: x.paused ? 'paused' : undefined,
-        icon: Layers,
-        mono: true,
-        run: go(`/queues/${encodeURIComponent(x.name)}`),
-      })),
+      ...sortedQueues.map((x) => {
+        const hints = [x.paused && 'paused', isSystemQueue(x.name) && 'system'].filter(Boolean).join(' · ');
+        return {
+          key: `queue:${x.name}`,
+          group: 'Queues',
+          label: x.name,
+          hint: hints || undefined,
+          icon: Layers,
+          mono: true,
+          run: go(`/queues/${encodeURIComponent(x.name)}`),
+        };
+      }),
       ...(schedules.data?.schedules ?? []).map((x) => ({
         key: `schedule:${x.name}`,
         group: 'Schedules',
@@ -116,6 +125,15 @@ function Palette({ onClose, onCreate }: { onClose: () => void; onCreate: (what: 
         icon: CalendarClock,
         mono: true,
         run: go(`/schedules/${encodeURIComponent(x.name)}`),
+      })),
+      ...(workflows.data?.workflows ?? []).map((x) => ({
+        key: `workflow:${x.name}`,
+        group: 'Workflows',
+        label: x.name,
+        hint: `${x.steps.length} ${x.steps.length === 1 ? 'step' : 'steps'}`,
+        icon: Workflow,
+        mono: true,
+        run: go(`/workflows/${encodeURIComponent(x.name)}`),
       })),
       ...(
         [
@@ -136,16 +154,23 @@ function Palette({ onClose, onCreate }: { onClose: () => void; onCreate: (what: 
     q,
   );
   // What was typed may be an ID or an idempotency key rather than a name.
-  if (/^(task|run)_\S+$/.test(q)) {
-    const run = q.startsWith('run_');
+  const idMatch = /^(task|run|grp|wfr)_\S+$/.exec(q);
+  if (idMatch) {
+    const kind = idMatch[1] as 'task' | 'run' | 'grp' | 'wfr';
+    const dest = {
+      task: { path: 'tasks', hint: 'task' },
+      run: { path: 'runs', hint: 'run' },
+      grp: { path: 'groups', hint: 'group' },
+      wfr: { path: 'workflow-runs', hint: 'workflow run' },
+    }[kind];
     items.unshift({
       key: 'id',
       group: 'Open',
       label: q,
-      hint: run ? 'run' : 'task',
+      hint: dest.hint,
       icon: Hash,
       mono: true,
-      run: go(`/${run ? 'runs' : 'tasks'}/${encodeURIComponent(q)}`),
+      run: go(`/${dest.path}/${encodeURIComponent(q)}`),
     });
   } else if (q) {
     items.push({
@@ -186,7 +211,7 @@ function Palette({ onClose, onCreate }: { onClose: () => void; onCreate: (what: 
             setActive(0);
           }}
           onKeyDown={onKeyDown}
-          placeholder="Pages, queues, schedules, a task or run ID…"
+          placeholder="Pages, queues, schedules, workflows, or an ID…"
           aria-label="Search"
           className="h-12 flex-1 bg-transparent text-sm outline-none placeholder:text-faint"
         />

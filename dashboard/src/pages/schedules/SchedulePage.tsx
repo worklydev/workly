@@ -143,7 +143,7 @@ function Overview({ schedule }: { schedule: Schedule }) {
             <span className="flex h-7 items-center gap-2 font-sans text-sm">
               <TaskStateBadge state={last.state} />
               <span className="text-muted-foreground">
-                <RelativeTime iso={last.scheduled_for} />
+                <RelativeTime iso={last.finished_at ?? last.created_at} />
               </span>
             </span>
           ) : (

@@ -1,6 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { cn } from 'cn';
-import { RotateCcw, TriangleAlert } from 'lucide-react';
+import { RotateCcw } from 'lucide-react';
 import { Link, useParams } from 'react-router';
 import {
   cancelRunMutation,
@@ -15,6 +14,7 @@ import { CodePanel } from '../../components/CodePanel';
 import { ConfirmButton } from '../../components/ConfirmButton';
 import { CopyButton } from '../../components/CopyButton';
 import { DisabledReason } from '../../components/DisabledReason';
+import { Notice } from '../../components/Notice';
 import { PageHeader } from '../../components/PageHeader';
 import { InlineFields } from '../../components/InlineFields';
 import { ErrorText, Muted } from '../../components/QueryState';
@@ -90,7 +90,7 @@ export function RunPage() {
           ]}
         />
       </div>
-      <Notice run={run} schedule={schedule} />
+      <RunNotice run={run} schedule={schedule} />
       <StatStrip className="grid-cols-2 sm:grid-cols-4">
         <StatCard label="Attempts" value={run.attempt_count} detail={`max ${schedule?.max_attempts ?? '…'}`} />
         <StatCard
@@ -185,38 +185,63 @@ function RunActions({ run }: { run: Run }) {
 }
 
 /** Why the run didn't go as planned, when there's a reason to show. */
-function Notice({ run, schedule }: { run: Run; schedule?: Schedule }) {
-  let tone: 'warning' | 'danger';
-  let text: React.ReactNode;
+function RunNotice({ run, schedule }: { run: Run; schedule?: Schedule }) {
   if (run.state === 'skipped' && run.skip_reason) {
-    tone = 'warning';
-    text = <>Skipped: {SKIP_REASONS[run.skip_reason].toLowerCase()} Retry it to deliver this slot now.</>;
-  } else if (run.state === 'failed') {
-    tone = 'danger';
-    text = (
-      <>
-        Failed after {run.attempt_count} attempt
-        {run.attempt_count === 1 ? '' : 's'}
+    return (
+      <Notice tone="warning" detail="Retry it to deliver this slot now.">
+        Skipped: {SKIP_REASONS[run.skip_reason].toLowerCase()}
+      </Notice>
+    );
+  }
+  if (run.state === 'failed') {
+    return (
+      <Notice tone="danger" detail={schedule && whyFailed(run, schedule)}>
+        Failed after {run.attempt_count} attempt{run.attempt_count === 1 ? '' : 's'}
         {run.last_error ? `: ${run.last_error}` : '.'}
+      </Notice>
+    );
+  }
+  if (run.state === 'pending' && schedule?.paused && run.trigger === 'schedule') {
+    return <Notice tone="warning">The schedule is paused, but runs already created still go.</Notice>;
+  }
+  return null;
+}
+
+/**
+ * Why Workly stopped retrying: the attempts ran out, or the last response
+ * was one it doesn't retry (mirrors TaskPage's whyFailed).
+ */
+function whyFailed(run: Run, schedule: Schedule): React.ReactNode {
+  const status = run.last_status;
+  const max = schedule.max_attempts;
+  const exhausted = run.attempt_count >= max;
+  const policy = (
+    <Link to={`/schedules/${encodeURIComponent(run.schedule)}`} className="underline underline-offset-4">
+      the schedule's settings
+    </Link>
+  );
+
+  if (status !== undefined && status >= 300 && status < 400) {
+    return <>Redirects aren't followed, and aren't retried. Point the schedule at the final URL.</>;
+  }
+  if (!exhausted && status !== undefined && status >= 400 && status < 500 && status !== 408 && status !== 429) {
+    return schedule.retry_on_4xx ? (
+      <>It wasn't retried because 4xx responses weren't retried when it failed. They are now (Retry 4xx).</>
+    ) : (
+      <>
+        4xx responses other than 408 and 429 aren't retried, since the request itself is usually the problem. To retry
+        them, turn on Retry 4xx in {policy}.
       </>
     );
-  } else if (run.state === 'pending' && schedule?.paused && run.trigger === 'schedule') {
-    tone = 'warning';
-    text = <>The schedule is paused, but runs already created still go.</>;
-  } else {
-    return null;
   }
-  return (
-    <div
-      className={cn(
-        'flex items-start gap-2 rounded-lg px-3 py-2',
-        tone === 'warning' ? 'bg-warning/12 text-warning' : 'bg-destructive/12 text-destructive',
-      )}
-    >
-      <TriangleAlert className="mt-0.5 size-4 shrink-0" />
-      <span className="min-w-0 break-words">{text}</span>
-    </div>
-  );
+  if (exhausted) {
+    return (
+      <>
+        That's the limit in {policy} (Max attempts: {max}).
+      </>
+    );
+  }
+  return null;
 }
 
 function Request({ run }: { run: Run }) {

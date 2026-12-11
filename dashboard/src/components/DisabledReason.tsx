@@ -16,7 +16,7 @@ export function DisabledReason({ reason, children }: { reason?: string; children
         openOnHover
         delay={150}
         nativeButton={false}
-        render={<span tabIndex={0} />}
+        render={(props) => <span {...props} role={undefined} tabIndex={0} />}
         className="inline-flex cursor-not-allowed rounded-md outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
       >
         {children}

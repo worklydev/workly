@@ -99,14 +99,21 @@ function IssueRow({ issue: i }: { issue: Issue }) {
       <Link
         to={i.to}
         title={i.detail}
-        className="group/row flex h-10 items-center gap-3 px-4 text-sm transition-colors hover:bg-muted/50"
+        className="group/row flex flex-col gap-0.5 px-4 py-2.5 text-sm transition-colors hover:bg-muted/50 sm:h-10 sm:flex-row sm:items-center sm:gap-3 sm:py-0"
       >
         {/* Where the summary's dot is, so names line up under the sentence. */}
-        <span className="w-2 shrink-0" />
-        <span className="w-36 shrink-0 truncate font-mono text-xs" title={i.name}>
-          {i.name}
+        <span className="hidden w-2 shrink-0 sm:inline" />
+        <span className="flex items-center justify-between gap-2 sm:w-36 sm:shrink-0">
+          <span className="truncate font-mono text-xs" title={i.name}>
+            {i.name}
+          </span>
+          {i.at && (
+            <span className="shrink-0 text-xs text-faint sm:hidden">
+              <RelativeTime iso={i.at} />
+            </span>
+          )}
         </span>
-        <span className="flex min-w-0 grow items-baseline gap-2">
+        <span className="flex min-w-0 grow flex-wrap items-baseline gap-x-2 gap-y-0.5 sm:flex-nowrap">
           <span className={cn('shrink-0', WHAT[i.tone])}>{i.what}</span>
           {i.detail && <span className="min-w-0 truncate text-muted-foreground">{i.detail}</span>}
           {i.more && <span className="hidden shrink-0 text-xs text-faint sm:inline">{i.more}</span>}
@@ -116,7 +123,7 @@ function IssueRow({ issue: i }: { issue: Issue }) {
             <RelativeTime iso={i.at} />
           </span>
         )}
-        <ArrowRight className="size-3.5 shrink-0 text-faint opacity-0 transition-opacity group-hover/row:opacity-100" />
+        <ArrowRight className="hidden size-3.5 shrink-0 text-faint opacity-0 transition-opacity group-hover/row:opacity-100 sm:inline" />
       </Link>
     </li>
   );

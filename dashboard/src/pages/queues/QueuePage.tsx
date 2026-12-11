@@ -500,22 +500,20 @@ function QueueTasks({ queue }: { queue: Queue }) {
   return (
     <div id={TASKS_ID} className="scroll-mt-4">
       <Section title="Tasks">
-        <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
-          <Tabs value={state} onValueChange={(value) => set('state', String(value))}>
-            <TabsList>
-              {STATES.map((s) => (
-                <TabsTab key={s} value={s} className="flex items-center gap-1.5">
-                  {s === 'all' ? 'All' : s.charAt(0).toUpperCase() + s.slice(1)}
-                  {s !== 'all' && counts[s] !== undefined && counts[s] > 0 && (
-                    <span className={cn('font-mono text-xs', s === 'failed' ? 'text-destructive' : 'text-faint')}>
-                      {formatCount(counts[s])}
-                    </span>
-                  )}
-                </TabsTab>
-              ))}
-            </TabsList>
-          </Tabs>
-        </div>
+        <Tabs value={state} onValueChange={(value) => set('state', String(value))}>
+          <TabsList>
+            {STATES.map((s) => (
+              <TabsTab key={s} value={s} className="flex items-center gap-1.5">
+                {s === 'all' ? 'All' : s.charAt(0).toUpperCase() + s.slice(1)}
+                {s !== 'all' && counts[s] !== undefined && counts[s] > 0 && (
+                  <span className={cn('font-mono text-xs', s === 'failed' ? 'text-destructive' : 'text-faint')}>
+                    {formatCount(counts[s])}
+                  </span>
+                )}
+              </TabsTab>
+            ))}
+          </TabsList>
+        </Tabs>
         {lastError !== null && (
           <div className="flex min-w-0 items-center gap-2 text-xs">
             <span className="shrink-0 text-muted-foreground">Last error</span>
