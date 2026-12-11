@@ -95,40 +95,78 @@ func (v vec) header(w *bufio.Writer) {
 	fmt.Fprintf(w, "# HELP %s %s\n# TYPE %s %s\n", v.name, escapeHelp(v.help), v.name, v.typ)
 }
 
-// key joins label values into a map key; \xff can't occur in valid UTF-8.
-func (v vec) key(values []string) string {
+// keyBuf writes label values joined by \xff into buf (growing only if needed)
+// so map lookups on existing series allocate zero bytes.
+func (v vec) keyBuf(buf []byte, values []string) []byte {
 	if len(values) != len(v.labels) {
 		panic(fmt.Sprintf("metrics: %s takes %d label values, got %d", v.name, len(v.labels), len(values)))
 	}
-	return strings.Join(values, "\xff")
+	for i, val := range values {
+		if i > 0 {
+			buf = append(buf, '\xff')
+		}
+		buf = append(buf, val...)
+	}
+	return buf
+}
+
+// labelBase renders the inner pairs a="x",b="y" (without braces) once per series.
+func (v vec) labelBase(key string) string {
+	if len(v.labels) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(key) + len(v.labels)*12)
+	rest := key
+	for i, label := range v.labels {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		var val string
+		if sep := strings.IndexByte(rest, '\xff'); sep >= 0 {
+			val, rest = rest[:sep], rest[sep+1:]
+		} else {
+			val, rest = rest, ""
+		}
+		b.WriteString(label)
+		b.WriteString(`="`)
+		b.WriteString(escapeLabel(val))
+		b.WriteByte('"')
+	}
+	return b.String()
 }
 
 // labelPairs renders {a="x",b="y"} plus any extra pair (the histogram's le).
 func (v vec) labelPairs(key string, extra ...string) string {
-	var pairs []string
-	if len(v.labels) > 0 {
-		for i, value := range strings.Split(key, "\xff") {
-			pairs = append(pairs, v.labels[i]+`="`+escapeLabel(value)+`"`)
-		}
-	}
-	for i := 0; i+1 < len(extra); i += 2 {
-		pairs = append(pairs, extra[i]+`="`+extra[i+1]+`"`)
-	}
-	if len(pairs) == 0 {
+	base := v.labelBase(key)
+	if base == "" && len(extra) == 0 {
 		return ""
 	}
-	return "{" + strings.Join(pairs, ",") + "}"
+	var b strings.Builder
+	b.WriteByte('{')
+	b.WriteString(base)
+	for i := 0; i+1 < len(extra); i += 2 {
+		if base != "" || i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(extra[i])
+		b.WriteString(`="`)
+		b.WriteString(extra[i+1])
+		b.WriteByte('"')
+	}
+	b.WriteByte('}')
+	return b.String()
 }
 
 // Counter is a monotonically increasing value per label set.
 type Counter struct {
 	vec
 	mu     sync.Mutex
-	values map[string]float64
+	values map[string]*float64
 }
 
 func (r *Registry) Counter(name, help string, labels ...string) *Counter {
-	c := &Counter{vec: vec{name, help, "counter", labels}, values: map[string]float64{}}
+	c := &Counter{vec: vec{name, help, "counter", labels}, values: map[string]*float64{}}
 	r.register(c)
 	return c
 }
@@ -136,9 +174,16 @@ func (r *Registry) Counter(name, help string, labels ...string) *Counter {
 func (c *Counter) Inc(labelValues ...string) { c.Add(1, labelValues...) }
 
 func (c *Counter) Add(v float64, labelValues ...string) {
-	k := c.key(labelValues)
+	var stack [128]byte
+	kb := c.keyBuf(stack[:0], labelValues)
 	c.mu.Lock()
-	c.values[k] += v
+	if p := c.values[string(kb)]; p != nil {
+		*p += v
+		c.mu.Unlock()
+		return
+	}
+	val := v
+	c.values[string(kb)] = &val
 	c.mu.Unlock()
 }
 
@@ -152,11 +197,20 @@ func (c *Counter) write(w *bufio.Writer) {
 	c.mu.Lock()
 	snap := make([]sample, 0, len(c.values))
 	for _, k := range sortedKeys(c.values) {
-		snap = append(snap, sample{key: k, val: c.values[k]})
+		snap = append(snap, sample{key: k, val: *c.values[k]})
 	}
 	c.mu.Unlock()
 	for _, s := range snap {
-		fmt.Fprintf(w, "%s%s %s\n", c.name, c.labelPairs(s.key), formatFloat(s.val))
+		base := c.labelBase(s.key)
+		w.WriteString(c.name)
+		if base != "" {
+			w.WriteByte('{')
+			w.WriteString(base)
+			w.WriteByte('}')
+		}
+		w.WriteByte(' ')
+		w.WriteString(formatFloat(s.val))
+		w.WriteByte('\n')
 	}
 }
 
@@ -164,19 +218,26 @@ func (c *Counter) write(w *bufio.Writer) {
 type Gauge struct {
 	vec
 	mu     sync.Mutex
-	values map[string]float64
+	values map[string]*float64
 }
 
 func (r *Registry) Gauge(name, help string, labels ...string) *Gauge {
-	g := &Gauge{vec: vec{name, help, "gauge", labels}, values: map[string]float64{}}
+	g := &Gauge{vec: vec{name, help, "gauge", labels}, values: map[string]*float64{}}
 	r.register(g)
 	return g
 }
 
 func (g *Gauge) Set(v float64, labelValues ...string) {
-	k := g.key(labelValues)
+	var stack [128]byte
+	kb := g.keyBuf(stack[:0], labelValues)
 	g.mu.Lock()
-	g.values[k] = v
+	if p := g.values[string(kb)]; p != nil {
+		*p = v
+		g.mu.Unlock()
+		return
+	}
+	val := v
+	g.values[string(kb)] = &val
 	g.mu.Unlock()
 }
 
@@ -193,20 +254,30 @@ func (g *Gauge) write(w *bufio.Writer) {
 	g.mu.Lock()
 	snap := make([]sample, 0, len(g.values))
 	for _, k := range sortedKeys(g.values) {
-		snap = append(snap, sample{key: k, val: g.values[k]})
+		snap = append(snap, sample{key: k, val: *g.values[k]})
 	}
 	g.mu.Unlock()
 	for _, s := range snap {
-		fmt.Fprintf(w, "%s%s %s\n", g.name, g.labelPairs(s.key), formatFloat(s.val))
+		base := g.labelBase(s.key)
+		w.WriteString(g.name)
+		if base != "" {
+			w.WriteByte('{')
+			w.WriteString(base)
+			w.WriteByte('}')
+		}
+		w.WriteByte(' ')
+		w.WriteString(formatFloat(s.val))
+		w.WriteByte('\n')
 	}
 }
 
 // Histogram counts observations into cumulative buckets per label set.
 type Histogram struct {
 	vec
-	buckets []float64
-	mu      sync.Mutex
-	values  map[string]*histogramValue
+	buckets   []float64
+	bucketStr []string
+	mu        sync.Mutex
+	values    map[string]*histogramValue
 }
 
 type histogramValue struct {
@@ -216,25 +287,35 @@ type histogramValue struct {
 }
 
 func (r *Registry) Histogram(name, help string, buckets []float64, labels ...string) *Histogram {
-	h := &Histogram{vec: vec{name, help, "histogram", labels}, buckets: buckets, values: map[string]*histogramValue{}}
+	bstr := make([]string, len(buckets))
+	for i, le := range buckets {
+		bstr[i] = formatFloat(le)
+	}
+	h := &Histogram{
+		vec:       vec{name, help, "histogram", labels},
+		buckets:   buckets,
+		bucketStr: bstr,
+		values:    map[string]*histogramValue{},
+	}
 	r.register(h)
 	return h
 }
 
 func (h *Histogram) Observe(v float64, labelValues ...string) {
-	k := h.key(labelValues)
+	var stack [128]byte
+	kb := h.keyBuf(stack[:0], labelValues)
 	h.mu.Lock()
-	defer h.mu.Unlock()
-	hv := h.values[k]
+	hv := h.values[string(kb)]
 	if hv == nil {
 		hv = &histogramValue{counts: make([]uint64, len(h.buckets))}
-		h.values[k] = hv
+		h.values[string(kb)] = hv
 	}
 	if i, _ := slices.BinarySearch(h.buckets, v); i < len(h.buckets) {
 		hv.counts[i]++
 	}
 	hv.count++
 	hv.sum += v
+	h.mu.Unlock()
 }
 
 func (h *Histogram) write(w *bufio.Writer) {
@@ -257,15 +338,55 @@ func (h *Histogram) write(w *bufio.Writer) {
 		})
 	}
 	h.mu.Unlock()
+	var num [32]byte
 	for _, hv := range snap {
+		base := h.labelBase(hv.key)
 		var cumulative uint64
-		for i, le := range h.buckets {
+		for i, le := range h.bucketStr {
 			cumulative += hv.counts[i]
-			fmt.Fprintf(w, "%s_bucket%s %d\n", h.name, h.labelPairs(hv.key, "le", formatFloat(le)), cumulative)
+			w.WriteString(h.name)
+			w.WriteString("_bucket{")
+			if base != "" {
+				w.WriteString(base)
+				w.WriteByte(',')
+			}
+			w.WriteString(`le="`)
+			w.WriteString(le)
+			w.WriteString(`"} `)
+			w.Write(strconv.AppendUint(num[:0], cumulative, 10))
+			w.WriteByte('\n')
 		}
-		fmt.Fprintf(w, "%s_bucket%s %d\n", h.name, h.labelPairs(hv.key, "le", "+Inf"), hv.count)
-		fmt.Fprintf(w, "%s_sum%s %s\n", h.name, h.labelPairs(hv.key), formatFloat(hv.sum))
-		fmt.Fprintf(w, "%s_count%s %d\n", h.name, h.labelPairs(hv.key), hv.count)
+		w.WriteString(h.name)
+		w.WriteString("_bucket{")
+		if base != "" {
+			w.WriteString(base)
+			w.WriteByte(',')
+		}
+		w.WriteString(`le="+Inf"} `)
+		w.Write(strconv.AppendUint(num[:0], hv.count, 10))
+		w.WriteByte('\n')
+
+		w.WriteString(h.name)
+		w.WriteString("_sum")
+		if base != "" {
+			w.WriteByte('{')
+			w.WriteString(base)
+			w.WriteByte('}')
+		}
+		w.WriteByte(' ')
+		w.WriteString(formatFloat(hv.sum))
+		w.WriteByte('\n')
+
+		w.WriteString(h.name)
+		w.WriteString("_count")
+		if base != "" {
+			w.WriteByte('{')
+			w.WriteString(base)
+			w.WriteByte('}')
+		}
+		w.WriteByte(' ')
+		w.Write(strconv.AppendUint(num[:0], hv.count, 10))
+		w.WriteByte('\n')
 	}
 }
 

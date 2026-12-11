@@ -62,7 +62,7 @@ func Open(ctx context.Context, url string) (*Store, error) {
 	db := stdlib.OpenDBFromPool(pool)
 	n := newNotifier(pool)
 	return &Store{
-		Store:      sqlstore.New(db, sqlstore.Options{Postgres: true, Notify: n.notify}),
+		Store:      sqlstore.New(db, sqlstore.Options{Postgres: true, Notify: n.notify, NotifySchedule: n.notifySchedule}),
 		pool:       pool,
 		db:         db,
 		migrations: migrations,
@@ -76,15 +76,22 @@ func Open(ctx context.Context, url string) (*Store, error) {
 // behind one WAL flush at a time. Wake-ups are coalesced so at most one is in
 // flight; the leader only needs to know that something changed.
 type notifier struct {
-	pool    *pgxpool.Pool
-	pending chan struct{}
-	stop    context.CancelFunc
-	done    chan struct{}
+	pool            *pgxpool.Pool
+	pending         chan struct{}
+	pendingSchedule chan struct{}
+	stop            context.CancelFunc
+	done            chan struct{}
 }
 
 func newNotifier(pool *pgxpool.Pool) *notifier {
 	ctx, cancel := context.WithCancel(context.Background())
-	n := &notifier{pool: pool, pending: make(chan struct{}, 1), stop: cancel, done: make(chan struct{})}
+	n := &notifier{
+		pool:            pool,
+		pending:         make(chan struct{}, 1),
+		pendingSchedule: make(chan struct{}, 1),
+		stop:            cancel,
+		done:            make(chan struct{}),
+	}
 	go n.run(ctx)
 	return n
 }
@@ -92,6 +99,13 @@ func newNotifier(pool *pgxpool.Pool) *notifier {
 func (n *notifier) notify() {
 	select {
 	case n.pending <- struct{}{}:
+	default:
+	}
+}
+
+func (n *notifier) notifySchedule() {
+	select {
+	case n.pendingSchedule <- struct{}{}:
 	default:
 	}
 }
@@ -105,6 +119,8 @@ func (n *notifier) run(ctx context.Context) {
 		case <-n.pending:
 			// A lost wake-up only delays dispatch until the next poll.
 			_, _ = n.pool.Exec(ctx, `SELECT pg_notify($1, current_schema())`, notifyChannel)
+		case <-n.pendingSchedule:
+			_, _ = n.pool.Exec(ctx, `SELECT pg_notify($1, current_schema() || ':schedules')`, notifyChannel)
 		}
 	}
 }
@@ -178,25 +194,27 @@ func (s *Store) TryLead(ctx context.Context) (store.Leader, error) {
 
 	lctx, cancel := context.WithCancel(context.Background())
 	l := &leader{
-		conn:   conn,
-		schema: schema,
-		cancel: cancel,
-		wake:   make(chan struct{}, 1),
-		lost:   make(chan struct{}),
-		done:   make(chan struct{}),
+		conn:         conn,
+		schema:       schema,
+		cancel:       cancel,
+		wake:         make(chan struct{}, 1),
+		scheduleWake: make(chan struct{}, 1),
+		lost:         make(chan struct{}),
+		done:         make(chan struct{}),
 	}
 	go l.watch(lctx)
 	return l, nil
 }
 
 type leader struct {
-	conn     *pgx.Conn
-	schema   string
-	cancel   context.CancelFunc
-	wake     chan struct{}
-	lost     chan struct{}
-	done     chan struct{}
-	lostOnce sync.Once
+	conn         *pgx.Conn
+	schema       string
+	cancel       context.CancelFunc
+	wake         chan struct{}
+	scheduleWake chan struct{}
+	lost         chan struct{}
+	done         chan struct{}
+	lostOnce     sync.Once
 }
 
 // watchInterval bounds how long a dead leader connection goes unnoticed.
@@ -206,6 +224,7 @@ const watchInterval = 5 * time.Second
 // the connection until it returns.
 func (l *leader) watch(ctx context.Context) {
 	defer close(l.done)
+	schedulePayload := l.schema + ":schedules"
 	for {
 		wctx, cancel := context.WithTimeout(ctx, watchInterval)
 		n, err := l.conn.WaitForNotification(wctx)
@@ -213,7 +232,7 @@ func (l *leader) watch(ctx context.Context) {
 		switch {
 		case ctx.Err() != nil:
 			return
-		case err == nil && n.Payload != "" && n.Payload != l.schema:
+		case err == nil && n.Payload != "" && n.Payload != l.schema && n.Payload != schedulePayload:
 			// Another install's wake-up. An empty payload is from a replica
 			// that predates schema payloads, mid rolling deploy.
 			continue
@@ -221,6 +240,12 @@ func (l *leader) watch(ctx context.Context) {
 			select {
 			case l.wake <- struct{}{}:
 			default:
+			}
+			if n.Payload == "" || n.Payload == schedulePayload {
+				select {
+				case l.scheduleWake <- struct{}{}:
+				default:
+				}
 			}
 			continue
 		case errors.Is(err, context.DeadlineExceeded):
@@ -237,8 +262,9 @@ func (l *leader) watch(ctx context.Context) {
 	}
 }
 
-func (l *leader) Wake() <-chan struct{} { return l.wake }
-func (l *leader) Lost() <-chan struct{} { return l.lost }
+func (l *leader) Wake() <-chan struct{}         { return l.wake }
+func (l *leader) ScheduleWake() <-chan struct{} { return l.scheduleWake }
+func (l *leader) Lost() <-chan struct{}         { return l.lost }
 
 // Release closes the connection, which releases the lock.
 func (l *leader) Release() {

@@ -311,24 +311,32 @@ func (d *Dispatcher) lead(ctx context.Context, leader store.Leader) {
 		background.Go(func() { d.opts.Alerts.Run(leadCtx) })
 	}
 
-	// The schedule loop runs alongside, until this loop returns. Each loop
-	// gets every wake-up.
-	wake, scheduleWake := make(chan struct{}, 1), make(chan struct{}, 1)
-	background.Go(func() {
-		for {
-			select {
-			case <-leadCtx.Done():
-				return
-			case <-leader.Wake():
-				for _, c := range []chan struct{}{wake, scheduleWake} {
-					select {
-					case c <- struct{}{}:
-					default:
+	// The schedule loop runs alongside, until this loop returns. When the
+	// leader separates schedule wake-ups from task wake-ups, task enqueues do
+	// not wake runSchedules.
+	var wake, scheduleWake <-chan struct{}
+	if sw, ok := leader.(interface{ ScheduleWake() <-chan struct{} }); ok {
+		wake = leader.Wake()
+		scheduleWake = sw.ScheduleWake()
+	} else {
+		taskW, schedW := make(chan struct{}, 1), make(chan struct{}, 1)
+		wake, scheduleWake = taskW, schedW
+		background.Go(func() {
+			for {
+				select {
+				case <-leadCtx.Done():
+					return
+				case <-leader.Wake():
+					for _, c := range []chan struct{}{taskW, schedW} {
+						select {
+						case c <- struct{}{}:
+						default:
+						}
 					}
 				}
 			}
-		}
-	})
+		})
+	}
 	background.Go(func() { d.runSchedules(leadCtx, deliverCtx, &wg, scheduleWake) })
 
 	// done is signalled when a delivery finishes and frees a slot.
@@ -360,6 +368,21 @@ func (d *Dispatcher) lead(ctx context.Context, leader store.Leader) {
 			d.log.Warn("dispatch failed", "err", err)
 		}
 		if more && d.free() > 0 {
+			continue
+		}
+
+		// When all delivery slots are full, nothing can be claimed until a
+		// delivery finishes (or it's time to reap), so skip NextRunAt and
+		// ignore enqueue wake-ups until a slot frees up.
+		if d.free() <= 0 {
+			reapWait := max(time.Until(lastReap.Add(d.opts.ReapInterval)), time.Millisecond)
+			timer := time.NewTimer(reapWait)
+			select {
+			case <-leadCtx.Done():
+			case <-done:
+			case <-timer.C:
+			}
+			timer.Stop()
 			continue
 		}
 
@@ -452,6 +475,9 @@ func (d *Dispatcher) dispatch(ctx, deliverCtx context.Context, wg *sync.WaitGrou
 			caps = append(caps, d.workspaceRoom(qs[0].WorkspaceID))
 		}
 	}
+	// Refresh free after DueQueues/refreshLimits so slots freed by a
+	// completing resultWriter batch are claimed together instead of 1 at a time.
+	free = d.free()
 	for i, allot := range allotByWorkspace(groups, caps, room, free) {
 		q := ready[i]
 		if allot == 0 {
@@ -481,7 +507,9 @@ func (d *Dispatcher) dispatch(ctx, deliverCtx context.Context, wg *sync.WaitGrou
 			d.unreserve(q, n)
 			return more, wait, err
 		}
-		d.unreserve(q, n-len(tasks))
+		if len(tasks) < n {
+			d.unreserve(q, n-len(tasks))
+		}
 		if len(tasks) > 0 {
 			d.opts.Changed(q.WorkspaceID)
 		}
@@ -611,14 +639,29 @@ func (d *Dispatcher) reap(ctx context.Context) {
 		}
 		return
 	}
+	if len(tasks) == 0 {
+		return
+	}
+	queues := map[queueKey]store.Queue{}
+	missing := map[queueKey]bool{}
+	var finishWG sync.WaitGroup
 	for _, t := range tasks {
 		if _, ok := d.delivering.Load(t.ID); ok {
 			// Still ours: a slow delivery or a slow write of its result.
 			continue
 		}
-		q, err := d.store.GetQueue(ctx, t.WorkspaceID, t.Queue)
-		if err != nil {
-			continue // deleted with its queue, or retried next round
+		k := queueKey{t.WorkspaceID, t.Queue}
+		if missing[k] {
+			continue
+		}
+		q, ok := queues[k]
+		if !ok {
+			q, err = d.store.GetQueue(ctx, t.WorkspaceID, t.Queue)
+			if err != nil {
+				missing[k] = true
+				continue // deleted with its queue, or retried next round
+			}
+			queues[k] = q
 		}
 		r := result{
 			started:  t.UpdatedAt, // when it was claimed
@@ -626,8 +669,12 @@ func (d *Dispatcher) reap(ctx context.Context) {
 			outcome:  store.OutcomeLost,
 			err:      "lease expired: the dispatcher stopped before the delivery finished",
 		}
-		d.finish(q, t, decide(q.QueueConfig, t, r, rand.Float64))
+		ar := decide(q.QueueConfig, t, r, rand.Float64)
+		// Submit concurrently so resultWriter batches reaped tasks into one
+		// transaction instead of N sequential commits.
+		finishWG.Go(func() { d.finish(q, t, ar) })
 	}
+	finishWG.Wait()
 }
 
 // sweep deletes finished tasks and runs past retention until ctx is

@@ -84,15 +84,19 @@ func (e *enqueuer) maxWrites() int {
 func (e *enqueuer) write(ctx context.Context) {
 	for {
 		e.mu.Lock()
-		batch := e.pending
-		if len(batch) > maxEnqueueBatch {
-			batch = batch[:maxEnqueueBatch]
-		}
-		e.pending = e.pending[len(batch):]
-		if len(batch) == 0 {
+		n := min(len(e.pending), maxEnqueueBatch)
+		if n == 0 {
+			e.pending = nil
 			e.writing--
 			e.mu.Unlock()
 			return
+		}
+		batch := make([]*enqueueReq, n)
+		copy(batch, e.pending[:n])
+		clear(e.pending[:n])
+		e.pending = e.pending[n:]
+		if len(e.pending) == 0 {
+			e.pending = nil
 		}
 		e.mu.Unlock()
 		e.writeBatch(ctx, batch)

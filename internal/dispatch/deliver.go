@@ -123,11 +123,18 @@ func (s Signer) secretsFor(ctx context.Context, ws workspace.ID) ([][]byte, erro
 // Header returns the headers of attempt number of t, sent at now: the task's
 // own, then Workly's.
 func (s Signer) Header(ctx context.Context, t store.Task, attempt int, now time.Time) (http.Header, error) {
-	secrets, err := s.secretsFor(ctx, t.WorkspaceID)
-	if err != nil {
+	h := make(http.Header, len(t.Headers)+7)
+	if err := s.writeHeader(ctx, h, t, attempt, now); err != nil {
 		return nil, err
 	}
-	h := http.Header{}
+	return h, nil
+}
+
+func (s Signer) writeHeader(ctx context.Context, h http.Header, t store.Task, attempt int, now time.Time) error {
+	secrets, err := s.secretsFor(ctx, t.WorkspaceID)
+	if err != nil {
+		return err
+	}
 	for k, v := range t.Headers {
 		h.Set(k, v)
 	}
@@ -137,20 +144,27 @@ func (s Signer) Header(ctx context.Context, t store.Task, attempt int, now time.
 	h.Set("Workly-Attempt", strconv.Itoa(attempt))
 	sign(h, secrets, t.Body, now)
 	if t.TraceContext != "" {
-		h.Set("traceparent", t.TraceContext)
+		h.Set("Traceparent", t.TraceContext)
 	}
-	return h, nil
+	return nil
 }
 
 // RunHeader returns the headers of attempt number of a schedule run, sent
 // at now: the run's own, then Workly's. Runs are told apart from tasks by
 // Workly-Run-Id, and carry the slot they are for.
 func (s Signer) RunHeader(ctx context.Context, r store.Run, attempt int, now time.Time) (http.Header, error) {
-	secrets, err := s.secretsFor(ctx, r.WorkspaceID)
-	if err != nil {
+	h := make(http.Header, len(r.Headers)+7)
+	if err := s.writeRunHeader(ctx, h, r, attempt, now); err != nil {
 		return nil, err
 	}
-	h := http.Header{}
+	return h, nil
+}
+
+func (s Signer) writeRunHeader(ctx context.Context, h http.Header, r store.Run, attempt int, now time.Time) error {
+	secrets, err := s.secretsFor(ctx, r.WorkspaceID)
+	if err != nil {
+		return err
+	}
 	for k, v := range r.Headers {
 		h.Set(k, v)
 	}
@@ -160,7 +174,7 @@ func (s Signer) RunHeader(ctx context.Context, r store.Run, attempt int, now tim
 	h.Set("Workly-Scheduled-For", r.ScheduledFor.UTC().Format(time.RFC3339))
 	h.Set("Workly-Attempt", strconv.Itoa(attempt))
 	sign(h, secrets, r.Body, now)
-	return h, nil
+	return nil
 }
 
 func sign(h http.Header, secrets [][]byte, body []byte, now time.Time) {
@@ -199,19 +213,19 @@ func newHTTPClient(maxConnsPerHost int, control DialControl) *http.Client {
 // deliver sends the task. Cancelling ctx (shutdown) yields OutcomeLost; the
 // task timeout yields OutcomeTimeout.
 func (d deliverer) deliver(ctx context.Context, t store.Task, timeout time.Duration) result {
-	return d.send(ctx, t.Method, t.URL, t.Body, timeout, func(now time.Time) (http.Header, error) {
-		return d.signer.Header(ctx, t, t.AttemptCount, now)
+	return d.send(ctx, t.Method, t.URL, t.Body, timeout, func(reqCtx context.Context, h http.Header, now time.Time) error {
+		return d.signer.writeHeader(reqCtx, h, t, t.AttemptCount, now)
 	})
 }
 
 // deliverRun sends a schedule run, as deliver does a task.
 func (d deliverer) deliverRun(ctx context.Context, r store.Run, timeout time.Duration) result {
-	return d.send(ctx, r.Method, r.URL, r.Body, timeout, func(now time.Time) (http.Header, error) {
-		return d.signer.RunHeader(ctx, r, r.AttemptCount, now)
+	return d.send(ctx, r.Method, r.URL, r.Body, timeout, func(reqCtx context.Context, h http.Header, now time.Time) error {
+		return d.signer.writeRunHeader(reqCtx, h, r, r.AttemptCount, now)
 	})
 }
 
-func (d deliverer) send(ctx context.Context, method, url string, body []byte, timeout time.Duration, header func(now time.Time) (http.Header, error)) result {
+func (d deliverer) send(ctx context.Context, method, url string, body []byte, timeout time.Duration, header func(ctx context.Context, h http.Header, now time.Time) error) result {
 	r := result{started: time.Now()}
 
 	reqCtx, cancel := context.WithTimeoutCause(ctx, timeout, errTaskTimeout)
@@ -222,7 +236,7 @@ func (d deliverer) send(ctx context.Context, method, url string, body []byte, ti
 		r.finished = time.Now()
 		return r
 	}
-	if req.Header, err = header(r.started); err != nil {
+	if err = header(reqCtx, req.Header, r.started); err != nil {
 		// Nothing was sent; the attempt is retried like a network error.
 		r.outcome, r.err = store.OutcomeNetworkError, "not sent: "+err.Error()
 		r.finished = time.Now()
@@ -238,17 +252,24 @@ func (d deliverer) send(ctx context.Context, method, url string, body []byte, ti
 	}
 	defer resp.Body.Close()
 
-	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxResponseBody))
-	_, _ = io.CopyN(io.Discard, resp.Body, maxDrain)
+	var bodyBuf [maxResponseBody]byte
+	n, _ := io.ReadFull(resp.Body, bodyBuf[:])
+	if n == maxResponseBody {
+		_, _ = io.CopyN(io.Discard, resp.Body, maxDrain)
+	}
 	r.finished = time.Now()
 
 	r.status = resp.StatusCode
-	r.body = string(respBody)
-	r.headers = map[string]string{}
+	if n > 0 {
+		r.body = string(bodyBuf[:n])
+	}
 	for _, h := range keptResponseHeaders {
 		// Repeated headers are kept joined, so that a step naming two
 		// resources in two headers is told it may name only one.
 		if v := strings.Join(resp.Header.Values(h), ", "); v != "" {
+			if r.headers == nil {
+				r.headers = map[string]string{}
+			}
 			r.headers[h] = v
 		}
 	}

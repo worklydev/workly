@@ -48,7 +48,7 @@ func (d *Dispatcher) runSchedules(ctx, deliverCtx context.Context, wg *sync.Wait
 		if err != nil && ctx.Err() == nil {
 			d.log.Warn("claiming schedule runs failed", "err", err)
 		}
-		if more {
+		if more && d.opts.MaxRunsInFlight-int(s.inFlight.Load()) > 0 {
 			continue
 		}
 

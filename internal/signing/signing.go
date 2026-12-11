@@ -31,26 +31,56 @@ var (
 
 // Sign returns the Workly-Signature header value.
 func Sign(secret []byte, timestamp int64, body []byte) string {
-	return "v1=" + hex.EncodeToString(mac(secret, timestamp, body))
+	var (
+		sum [sha256.Size]byte
+		out [3 + sha256.Size*2]byte
+	)
+	macInto(&sum, secret, timestamp, body)
+	out[0], out[1], out[2] = 'v', '1', '='
+	hex.Encode(out[3:], sum[:])
+	return string(out[:])
 }
 
 // SignAll returns a Workly-Signature header value with one signature per
 // secret, for rotating the signing secret: endpoints verifying with any of
 // them accept the delivery.
 func SignAll(secrets [][]byte, timestamp int64, body []byte) string {
-	sigs := make([]string, len(secrets))
-	for i, s := range secrets {
-		sigs[i] = Sign(s, timestamp, body)
+	switch len(secrets) {
+	case 0:
+		return ""
+	case 1:
+		return Sign(secrets[0], timestamp, body)
 	}
-	return strings.Join(sigs, ",")
+	const sigLen = 3 + sha256.Size*2
+	buf := make([]byte, 0, len(secrets)*(sigLen+1)-1)
+	var sum [sha256.Size]byte
+	for i, s := range secrets {
+		if i > 0 {
+			buf = append(buf, ',')
+		}
+		macInto(&sum, s, timestamp, body)
+		off := len(buf)
+		buf = append(buf, "v1="...)
+		buf = buf[:off+sigLen]
+		hex.Encode(buf[off+3:], sum[:])
+	}
+	return string(buf)
 }
 
 func mac(secret []byte, timestamp int64, body []byte) []byte {
+	var sum [sha256.Size]byte
+	macInto(&sum, secret, timestamp, body)
+	return sum[:]
+}
+
+func macInto(dst *[sha256.Size]byte, secret []byte, timestamp int64, body []byte) {
 	h := hmac.New(sha256.New, secret)
-	h.Write([]byte(strconv.FormatInt(timestamp, 10)))
-	h.Write([]byte("."))
+	var tsBuf [24]byte
+	ts := strconv.AppendInt(tsBuf[:0], timestamp, 10)
+	ts = append(ts, '.')
+	h.Write(ts)
 	h.Write(body)
-	return h.Sum(nil)
+	h.Sum(dst[:0])
 }
 
 // Verify checks the signature and timestamp headers against body. A

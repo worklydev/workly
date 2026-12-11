@@ -102,7 +102,7 @@ func (s *Store) PutSchedule(ctx context.Context, ws workspace.ID, name string, c
 	if err != nil {
 		return store.Schedule{}, false, err
 	}
-	s.wake()
+	s.wakeSchedule()
 	return sc, created, nil
 }
 
@@ -248,7 +248,7 @@ func (s *Store) SetSchedulePaused(ctx context.Context, ws workspace.ID, name str
 		return store.Schedule{}, err
 	}
 	if !paused {
-		s.wake()
+		s.wakeSchedule()
 	}
 	last, err := s.lastRuns(ctx, ws, name)
 	sc.LastRun = last[name]
@@ -268,7 +268,7 @@ func (s *Store) TriggerSchedule(ctx context.Context, ws workspace.ID, name strin
 	if err != nil {
 		return store.Run{}, err
 	}
-	s.wake()
+	s.wakeSchedule()
 	return r, nil
 }
 
@@ -522,7 +522,7 @@ func (s *Store) RetryRun(ctx context.Context, ws workspace.ID, id string) (store
 		return nil
 	})
 	if err == nil {
-		s.wake()
+		s.wakeSchedule()
 	}
 	return r, err
 }
@@ -558,17 +558,25 @@ func (s *Store) FireSchedule(ctx context.Context, f store.Fire, now time.Time) (
 		}
 		state, reason := store.RunPending, f.SkipReason
 		if reason == "" && sc.Overlap == store.OverlapSkip {
-			// A schedule that starts a workflow is still going while that
-			// workflow run is, though its own run finished once it started it.
 			var active int
-			err := s.queryRow(ctx, tx, `SELECT count(*) FROM (
-				SELECT 1 FROM runs
-				WHERE workspace_id = ? AND schedule = ? AND state IN ('pending', 'running')
-				UNION ALL
-				SELECT 1 FROM workflow_runs w JOIN runs ON runs.id = w.schedule_run_id
-				WHERE w.status = 'running' AND w.workspace_id = ? AND runs.schedule = ?
-				LIMIT 1) a`,
-				f.WorkspaceID, f.Schedule, f.WorkspaceID, f.Schedule).Scan(&active)
+			if sc.Workflow != "" {
+				// A schedule that starts a workflow is still going while that
+				// workflow run is, though its own run finished once it started it.
+				err = s.queryRow(ctx, tx, `SELECT count(*) FROM (
+					SELECT 1 FROM runs
+					WHERE workspace_id = ? AND schedule = ? AND state IN ('pending', 'running')
+					UNION ALL
+					SELECT 1 FROM workflow_runs w JOIN runs ON runs.id = w.schedule_run_id
+					WHERE w.status = 'running' AND w.workspace_id = ? AND runs.schedule = ?
+					LIMIT 1) a`,
+					f.WorkspaceID, f.Schedule, f.WorkspaceID, f.Schedule).Scan(&active)
+			} else {
+				err = s.queryRow(ctx, tx, `SELECT count(*) FROM (
+					SELECT 1 FROM runs
+					WHERE workspace_id = ? AND schedule = ? AND state IN ('pending', 'running')
+					LIMIT 1) a`,
+					f.WorkspaceID, f.Schedule).Scan(&active)
+			}
 			if err != nil {
 				return err
 			}
@@ -608,6 +616,14 @@ func (s *Store) NextScheduleWork(ctx context.Context, after time.Time) (time.Tim
 }
 
 func (s *Store) ClaimRuns(ctx context.Context, limit int, now time.Time, grace time.Duration) ([]store.RunClaim, error) {
+	// Skip opening a write transaction when nothing is due (especially
+	// valuable on SQLite where _txlock=immediate takes the single write lock).
+	var anyDue int
+	if err := s.queryRow(ctx, s.db, `SELECT 1 FROM runs WHERE state = 'pending' AND run_at <= ? LIMIT 1`, s.ts(now)).Scan(&anyDue); errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	} else if err != nil {
+		return nil, err
+	}
 	query := `SELECT ` + runColumns + ` FROM runs
 		WHERE state = 'pending' AND run_at <= ? ORDER BY run_at LIMIT ?`
 	if s.opts.Postgres {
