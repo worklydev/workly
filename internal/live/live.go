@@ -29,11 +29,12 @@ type Hub struct {
 	store store.Changes
 	log   *slog.Logger
 
-	mu      sync.Mutex
-	changed map[workspace.ID]struct{}
-	subs    map[workspace.ID]map[chan struct{}]struct{}
-	kick    chan struct{}
-	stopped chan struct{}
+	changedMu sync.Mutex
+	changed   map[workspace.ID]struct{}
+	subsMu    sync.RWMutex
+	subs      map[workspace.ID]map[chan struct{}]struct{}
+	kick      chan struct{}
+	stopped   chan struct{}
 }
 
 func New(s store.Changes, log *slog.Logger) *Hub {
@@ -49,9 +50,9 @@ func New(s store.Changes, log *slog.Logger) *Hub {
 
 // Changed records that the workspace changed. It doesn't block.
 func (h *Hub) Changed(ws workspace.ID) {
-	h.mu.Lock()
+	h.changedMu.Lock()
 	h.changed[ws] = struct{}{}
-	h.mu.Unlock()
+	h.changedMu.Unlock()
 	select {
 	case h.kick <- struct{}{}:
 	default:
@@ -63,19 +64,19 @@ func (h *Hub) Changed(ws workspace.ID) {
 // when done.
 func (h *Hub) Subscribe(ws workspace.ID) (c <-chan struct{}, cancel func()) {
 	ch := make(chan struct{}, 1)
-	h.mu.Lock()
+	h.subsMu.Lock()
 	if h.subs[ws] == nil {
 		h.subs[ws] = map[chan struct{}]struct{}{}
 	}
 	h.subs[ws][ch] = struct{}{}
-	h.mu.Unlock()
+	h.subsMu.Unlock()
 	return ch, func() {
-		h.mu.Lock()
+		h.subsMu.Lock()
 		delete(h.subs[ws], ch)
 		if len(h.subs[ws]) == 0 {
 			delete(h.subs, ws)
 		}
-		h.mu.Unlock()
+		h.subsMu.Unlock()
 	}
 }
 
@@ -106,13 +107,13 @@ func (h *Hub) publish(ctx context.Context) {
 			return
 		case <-h.kick:
 		}
-		h.mu.Lock()
+		h.changedMu.Lock()
 		ws := make([]workspace.ID, 0, len(h.changed))
 		for id := range h.changed {
 			ws = append(ws, id)
 		}
 		clear(h.changed)
-		h.mu.Unlock()
+		h.changedMu.Unlock()
 		if len(ws) == 0 {
 			continue
 		}
@@ -155,8 +156,8 @@ func (h *Hub) listen(ctx context.Context) {
 }
 
 func (h *Hub) notify(ws []workspace.ID) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
+	h.subsMu.RLock()
+	defer h.subsMu.RUnlock()
 	for _, id := range ws {
 		for ch := range h.subs[id] {
 			signal(ch)
@@ -165,8 +166,8 @@ func (h *Hub) notify(ws []workspace.ID) {
 }
 
 func (h *Hub) notifyAll() {
-	h.mu.Lock()
-	defer h.mu.Unlock()
+	h.subsMu.RLock()
+	defer h.subsMu.RUnlock()
 	for _, subs := range h.subs {
 		for ch := range subs {
 			signal(ch)

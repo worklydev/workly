@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	_ "time/tzdata" // a fallback where the system has no zoneinfo (distroless, Windows)
 )
@@ -190,17 +191,37 @@ const searchDays = 8 * 366
 func (s Schedule) Next(after time.Time, loc *time.Location) time.Time {
 	start := after.In(loc)
 	day := time.Date(start.Year(), start.Month(), start.Day(), 0, 0, 0, 0, time.UTC)
-	for i := range searchDays {
-		d := day.AddDate(0, 0, i)
-		if !has(s.month, int(d.Month())) || !s.dayMatches(d) {
+	limit := day.AddDate(0, 0, searchDays)
+	isUTC := loc == time.UTC
+	for d := day; d.Before(limit); {
+		if !has(s.month, int(d.Month())) {
+			d = time.Date(d.Year(), d.Month()+1, 1, 0, 0, 0, 0, time.UTC)
 			continue
 		}
-		for h := range 24 {
-			if !has(s.hour, h) || i == 0 && h < start.Hour() {
+		if !s.dayMatches(d) {
+			d = d.AddDate(0, 0, 1)
+			continue
+		}
+		sameDay := d.Equal(day)
+		startH := 0
+		if sameDay {
+			startH = start.Hour()
+		}
+		for h := startH; h < 24; h++ {
+			if !has(s.hour, h) {
 				continue
 			}
-			for m := range 60 {
-				if !has(s.minute, m) || i == 0 && h == start.Hour() && m < start.Minute() {
+			startM := 0
+			if sameDay && h == start.Hour() {
+				startM = start.Minute()
+				// In UTC there are no DST shifts, so an exact-minute match
+				// can never resolve to an instant after `after`.
+				if isUTC {
+					startM++
+				}
+			}
+			for m := startM; m < 60; m++ {
+				if !has(s.minute, m) {
 					continue
 				}
 				if t := resolve(d.Year(), d.Month(), d.Day(), h, m, loc); t.After(after) {
@@ -208,6 +229,7 @@ func (s Schedule) Next(after time.Time, loc *time.Location) time.Time {
 				}
 			}
 		}
+		d = d.AddDate(0, 0, 1)
 	}
 	return time.Time{}
 }
@@ -215,20 +237,49 @@ func (s Schedule) Next(after time.Time, loc *time.Location) time.Time {
 // Prev returns the last time at or before the given one that the schedule
 // matches in loc, or the zero time if there is none within eight years.
 func (s Schedule) Prev(at time.Time, loc *time.Location) time.Time {
-	// Search backwards in growing windows, so a frequent schedule needs a
-	// few steps and a yearly one still finds its slot.
-	for _, w := range []time.Duration{time.Minute, time.Hour, 24 * time.Hour, 32 * 24 * time.Hour, 366 * 24 * time.Hour, searchDays * 24 * time.Hour} {
-		t := s.Next(at.Add(-w), loc)
-		if t.IsZero() || t.After(at) {
+	end := at.In(loc)
+	day := time.Date(end.Year(), end.Month(), end.Day(), 0, 0, 0, 0, time.UTC)
+	earliest := day.AddDate(0, 0, -searchDays)
+	isUTC := loc == time.UTC
+	for d := day; d.After(earliest); {
+		if !has(s.month, int(d.Month())) {
+			// Day 0 of month M is the last day of month M-1.
+			d = time.Date(d.Year(), d.Month(), 0, 0, 0, 0, 0, time.UTC)
 			continue
 		}
-		for {
-			n := s.Next(t, loc)
-			if n.IsZero() || n.After(at) {
-				return t
-			}
-			t = n
+		if !s.dayMatches(d) {
+			d = d.AddDate(0, 0, -1)
+			continue
 		}
+		sameDay := d.Equal(day)
+		maxH := 23
+		if sameDay {
+			if isUTC {
+				maxH = end.Hour()
+			} else {
+				// On a fall-back day (shift <= 2h), a wall-clock hour slightly
+				// ahead of end.Hour() can still resolve to an instant <= at.
+				maxH = min(23, end.Hour()+2)
+			}
+		}
+		for h := maxH; h >= 0; h-- {
+			if !has(s.hour, h) {
+				continue
+			}
+			maxM := 59
+			if sameDay && isUTC && h == end.Hour() {
+				maxM = end.Minute()
+			}
+			for m := maxM; m >= 0; m-- {
+				if !has(s.minute, m) {
+					continue
+				}
+				if t := resolve(d.Year(), d.Month(), d.Day(), h, m, loc); !t.After(at) {
+					return t
+				}
+			}
+		}
+		d = d.AddDate(0, 0, -1)
 	}
 	return time.Time{}
 }
@@ -236,6 +287,9 @@ func (s Schedule) Prev(at time.Time, loc *time.Location) time.Time {
 // resolve returns the instant a wall-clock time fires in loc: its first
 // occurrence if the hour repeats, or the end of the gap if it was skipped.
 func resolve(year int, month time.Month, day, hour, min int, loc *time.Location) time.Time {
+	if loc == time.UTC {
+		return time.Date(year, month, day, hour, min, 0, 0, time.UTC)
+	}
 	wall := time.Date(year, month, day, hour, min, 0, 0, time.UTC)
 	t := time.Date(year, month, day, hour, min, 0, 0, loc)
 	if wallClock(t, loc).Equal(wall) {
@@ -268,15 +322,25 @@ func wallClock(t time.Time, loc *time.Location) time.Time {
 	return time.Date(l.Year(), l.Month(), l.Day(), l.Hour(), l.Minute(), l.Second(), 0, time.UTC)
 }
 
+var locCache sync.Map // map[string]*time.Location
+
 // LoadLocation loads an IANA timezone. Unlike time.LoadLocation it rejects
-// "" and "Local", whose meaning depends on the server.
+// "" and "Local", whose meaning depends on the server. Valid locations are
+// cached because time.LoadLocation reads zoneinfo on every call.
 func LoadLocation(name string) (*time.Location, error) {
 	if name == "" || name == "Local" {
 		return nil, fmt.Errorf("unknown timezone %q: use an IANA name such as UTC or Europe/Stockholm", name)
+	}
+	if name == "UTC" {
+		return time.UTC, nil
+	}
+	if v, ok := locCache.Load(name); ok {
+		return v.(*time.Location), nil
 	}
 	loc, err := time.LoadLocation(name)
 	if err != nil {
 		return nil, fmt.Errorf("unknown timezone %q: use an IANA name such as UTC or Europe/Stockholm", name)
 	}
+	locCache.Store(name, loc)
 	return loc, nil
 }

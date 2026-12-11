@@ -28,8 +28,10 @@ type Store struct {
 	*sqlstore.Store
 	db         *sql.DB
 	migrations []migrate.Migration
-	// wake signals the in-process dispatcher when a task is enqueued.
-	wake chan struct{}
+	// wake signals the in-process dispatcher when a task is enqueued;
+	// scheduleWake signals its schedule loop when a schedule or run changes.
+	wake         chan struct{}
+	scheduleWake chan struct{}
 
 	// listeners receive change notices; they're all in this process, since
 	// one process serves a SQLite database.
@@ -57,8 +59,9 @@ func Open(path string) (*Store, error) {
 
 	// _txlock=immediate takes the write lock at BEGIN, so concurrent writers
 	// wait on busy_timeout instead of failing with SQLITE_BUSY when a read
-	// lock can't be upgraded.
-	dsn := "file:" + path + "?_txlock=immediate&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)"
+	// lock can't be upgraded. synchronous=NORMAL is WAL-safe against process
+	// crashes and avoids an fsync on every commit.
+	dsn := "file:" + path + "?_txlock=immediate&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)"
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: %w", err)
@@ -71,8 +74,14 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
-	s := &Store{db: db, migrations: migrations, wake: make(chan struct{}, 1), listeners: map[*func([]workspace.ID)]struct{}{}}
-	s.Store = sqlstore.New(db, sqlstore.Options{Notify: s.notify})
+	s := &Store{
+		db:           db,
+		migrations:   migrations,
+		wake:         make(chan struct{}, 1),
+		scheduleWake: make(chan struct{}, 1),
+		listeners:    map[*func([]workspace.ID)]struct{}{},
+	}
+	s.Store = sqlstore.New(db, sqlstore.Options{Notify: s.notify, NotifySchedule: s.notifySchedule})
 	return s, nil
 }
 
@@ -115,6 +124,14 @@ func (s *Store) notify() {
 	}
 }
 
+func (s *Store) notifySchedule() {
+	s.notify()
+	select {
+	case s.scheduleWake <- struct{}{}:
+	default:
+	}
+}
+
 func (s *Store) PublishChanges(ctx context.Context, ws []workspace.ID) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -140,14 +157,16 @@ func (s *Store) ListenChanges(ctx context.Context, ready func(), fn func([]works
 
 // TryLead always succeeds: a SQLite database is served by a single process.
 func (s *Store) TryLead(ctx context.Context) (store.Leader, error) {
-	return &leader{wake: s.wake, lost: make(chan struct{})}, nil
+	return &leader{wake: s.wake, scheduleWake: s.scheduleWake, lost: make(chan struct{})}, nil
 }
 
 type leader struct {
-	wake chan struct{}
-	lost chan struct{}
+	wake         chan struct{}
+	scheduleWake chan struct{}
+	lost         chan struct{}
 }
 
-func (l *leader) Wake() <-chan struct{} { return l.wake }
-func (l *leader) Lost() <-chan struct{} { return l.lost }
-func (l *leader) Release()              {}
+func (l *leader) Wake() <-chan struct{}         { return l.wake }
+func (l *leader) ScheduleWake() <-chan struct{} { return l.scheduleWake }
+func (l *leader) Lost() <-chan struct{}         { return l.lost }
+func (l *leader) Release()                      {}

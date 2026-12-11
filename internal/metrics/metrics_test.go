@@ -143,3 +143,39 @@ func TestSlowScrapeDoesNotBlockUpdates(t *testing.T) {
 	close(bw.release)
 	<-done
 }
+
+func BenchmarkCounterInc(b *testing.B) {
+	r := NewRegistry()
+	c := r.Counter("tasks_enqueued_total", "Enqueued.", "workspace", "queue")
+	for b.Loop() {
+		c.Inc("default", "emails")
+	}
+}
+
+func BenchmarkHistogramObserve(b *testing.B) {
+	r := NewRegistry()
+	h := r.Histogram("dispatch_lag_seconds", "Lag.", []float64{0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 300, 900}, "workspace", "queue")
+	for b.Loop() {
+		h.Observe(0.042, "default", "emails")
+	}
+}
+
+func BenchmarkScrape(b *testing.B) {
+	r := NewRegistry()
+	c := r.Counter("tasks_enqueued_total", "Enqueued.", "workspace", "queue")
+	h := r.Histogram("dispatch_lag_seconds", "Lag.", []float64{0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 300, 900}, "workspace", "queue")
+	for i := range 50 {
+		q := "queue-" + string(rune('a'+i%26)) + string(rune('0'+i/26))
+		c.Inc("default", q)
+		h.Observe(0.042, "default", q)
+	}
+	var sb strings.Builder
+	bw := bufio.NewWriter(&sb)
+	ctx := b.Context()
+	for b.Loop() {
+		sb.Reset()
+		bw.Reset(&sb)
+		r.Write(ctx, bw)
+		_ = bw.Flush()
+	}
+}

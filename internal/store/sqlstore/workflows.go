@@ -148,12 +148,17 @@ func (s *Store) ListWorkflows(ctx context.Context, ws workspace.ID) ([]store.Wor
 // lastWorkflowRuns returns the latest run of the named workflow, or of
 // every workflow in the workspace if name is empty, by workflow.
 func (s *Store) lastWorkflowRuns(ctx context.Context, ws workspace.ID, name string) (map[string]*store.WorkflowRun, error) {
-	query := `SELECT ` + workflowRunColumns + ` FROM workflow_runs r
-		WHERE r.workspace_id = ? AND r.id = (SELECT max(l.id) FROM workflow_runs l
-			WHERE l.workspace_id = r.workspace_id AND l.workflow = r.workflow)`
+	// Drive from workflows (one index lookup each on workflow_runs_list)
+	// rather than scanning every historical run in the workspace.
+	query := `SELECT r.id, r.workspace_id, r.workflow, r.version, r.config, r.input, r.status, r.error,
+			r.idempotency_key, r.schedule_run_id, r.deadline_at, r.created_at, r.finished_at, r.attempt, r.retried_at
+		FROM workflows w
+		JOIN workflow_runs r ON r.id = (SELECT max(l.id) FROM workflow_runs l
+			WHERE l.workspace_id = w.workspace_id AND l.workflow = w.name)
+		WHERE w.workspace_id = ?`
 	args := []any{ws}
 	if name != "" {
-		query += ` AND r.workflow = ?`
+		query += ` AND w.name = ?`
 		args = append(args, name)
 	}
 	rows, err := s.query(ctx, s.db, query, args...)
@@ -262,20 +267,32 @@ func (s *Store) StartWorkflowRun(ctx context.Context, ws workspace.ID, name stri
 				return err
 			}
 		}
-		for i, sc := range r.Config.Steps {
-			deps, err := json.Marshal(nonNil(sc.DependsOn))
-			if err != nil {
-				return err
+		steps := make([]store.WorkflowStep, len(r.Config.Steps))
+		if len(r.Config.Steps) > 0 {
+			stepArgs := make([]any, 0, len(r.Config.Steps)*8)
+			createdAt := now.UTC().Truncate(time.Millisecond)
+			for i, sc := range r.Config.Steps {
+				deps := nonNil(sc.DependsOn)
+				depJSON, err := json.Marshal(deps)
+				if err != nil {
+					return err
+				}
+				stepID := id.New("wfs")
+				steps[i] = store.WorkflowStep{
+					ID:        stepID,
+					RunID:     runID,
+					Name:      sc.Name,
+					DependsOn: deps,
+					Status:    store.StepBlocked,
+					CreatedAt: createdAt,
+				}
+				stepArgs = append(stepArgs, stepID, runID, ws, i, sc.Name, string(depJSON), store.StepBlocked, s.ts(now))
 			}
 			if _, err := s.exec(ctx, tx, `INSERT INTO workflow_steps (id, run_id, workspace_id, position, name,
-					depends_on, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-				id.New("wfs"), runID, ws, i, sc.Name, string(deps), store.StepBlocked, s.ts(now)); err != nil {
+					depends_on, status, created_at) VALUES `+repeatRows("(?, ?, ?, ?, ?, ?, ?, ?)", len(r.Config.Steps)),
+				stepArgs...); err != nil {
 				return err
 			}
-		}
-		steps, err := s.listSteps(ctx, tx, runID)
-		if err != nil {
-			return err
 		}
 		for _, st := range steps {
 			if len(st.DependsOn) > 0 {

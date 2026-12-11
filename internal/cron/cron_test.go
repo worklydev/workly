@@ -140,6 +140,36 @@ func TestPrev(t *testing.T) {
 			t.Errorf("%q Prev(%s) = %s, want %s", tt.expr, tt.at, got, tt.want)
 		}
 	}
+
+	// Verify Prev matches Next across DST spring-forward, fall-back, half-hour
+	// shifts, and multi-month gaps: Prev(t) <= t < Next(Prev(t)).
+	for _, tc := range []struct {
+		expr, tz string
+		at       time.Time
+	}{
+		{"30 2 * * *", "Europe/Stockholm", time.Date(2026, 3, 29, 0, 59, 0, 0, time.UTC)},
+		{"30 2 * * *", "Europe/Stockholm", time.Date(2026, 3, 29, 1, 0, 0, 0, time.UTC)},
+		{"30 2 * * *", "Europe/Stockholm", time.Date(2026, 10, 25, 0, 29, 0, 0, time.UTC)},
+		{"30 2 * * *", "Europe/Stockholm", time.Date(2026, 10, 25, 0, 30, 0, 0, time.UTC)},
+		{"30 2 * * *", "Europe/Stockholm", time.Date(2026, 10, 25, 1, 0, 0, 0, time.UTC)},
+		{"30 2 * * *", "Europe/Stockholm", time.Date(2026, 10, 25, 1, 30, 0, 0, time.UTC)},
+		{"45 1 * * *", "Australia/Lord_Howe", time.Date(2026, 4, 4, 15, 0, 0, 0, time.UTC)},
+		{"* * * * 1-5", "UTC", time.Date(2026, 5, 3, 20, 0, 0, 0, time.UTC)},
+		{"* * * 1-10 *", "UTC", time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)},
+	} {
+		s, err := Parse(tc.expr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		l := mustLoad(t, tc.tz)
+		p := s.Prev(tc.at, l)
+		if p.IsZero() || p.After(tc.at) {
+			t.Fatalf("%q %s Prev(%s) = %s, want <= at", tc.expr, tc.tz, tc.at, p)
+		}
+		if next := s.Next(p, l); !next.After(tc.at) {
+			t.Fatalf("%q %s Next(Prev(%s)=%s) = %s, want > at", tc.expr, tc.tz, tc.at, p, next)
+		}
+	}
 }
 
 func TestLoadLocation(t *testing.T) {
@@ -150,5 +180,45 @@ func TestLoadLocation(t *testing.T) {
 	}
 	if _, err := LoadLocation("America/New_York"); err != nil {
 		t.Error(err)
+	}
+}
+
+func BenchmarkNextUTC(b *testing.B) {
+	s, _ := Parse("*/15 * * * *")
+	at := time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC)
+	for b.Loop() {
+		_ = s.Next(at, time.UTC)
+	}
+}
+
+func BenchmarkNextLeapDay(b *testing.B) {
+	s, _ := Parse("0 0 29 2 *")
+	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for b.Loop() {
+		_ = s.Next(at, time.UTC)
+	}
+}
+
+func BenchmarkPrevWeekday(b *testing.B) {
+	// Sunday evening: >24h since Friday 23:59, triggers the 32d window walk.
+	s, _ := Parse("* * * * 1-5")
+	at := time.Date(2026, 5, 3, 20, 0, 0, 0, time.UTC)
+	for b.Loop() {
+		_ = s.Prev(at, time.UTC)
+	}
+}
+
+func BenchmarkPrevMonthGap(b *testing.B) {
+	// December: >32d since Oct 31 23:59, triggers the 366d window walk.
+	s, _ := Parse("* * * 1-10 *")
+	at := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	for b.Loop() {
+		_ = s.Prev(at, time.UTC)
+	}
+}
+
+func BenchmarkLoadLocation(b *testing.B) {
+	for b.Loop() {
+		_, _ = LoadLocation("America/New_York")
 	}
 }

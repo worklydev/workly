@@ -65,3 +65,19 @@ func TestVerify(t *testing.T) {
 		})
 	}
 }
+
+func BenchmarkSign(b *testing.B) {
+	secret := []byte("benchmark-signing-secret-32bytes")
+	body := []byte(`{"task_id":"task_01J9ZK3M5Q8R2T4V6W8X0Y2Z4A","user_id":"123","amount":4200}`)
+	for b.Loop() {
+		_ = Sign(secret, 1790000000, body)
+	}
+}
+
+func BenchmarkSignAll(b *testing.B) {
+	secrets := [][]byte{[]byte("benchmark-signing-secret-new"), []byte("benchmark-signing-secret-old")}
+	body := []byte(`{"task_id":"task_01J9ZK3M5Q8R2T4V6W8X0Y2Z4A","user_id":"123","amount":4200}`)
+	for b.Loop() {
+		_ = SignAll(secrets, 1790000000, body)
+	}
+}

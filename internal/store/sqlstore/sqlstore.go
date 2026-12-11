@@ -33,19 +33,81 @@ type Options struct {
 	// an enqueue, a retry, a resumed queue or new limits. It wakes the
 	// dispatcher, which may run in another process.
 	Notify func()
+	// NotifySchedule is called after a commit that may have made schedules or
+	// schedule runs due sooner. When nil, Notify is used.
+	NotifySchedule func()
 }
 
 type Store struct {
 	db   *sql.DB
 	opts Options
-	// insertTask is the enqueue statement, built once.
+	// insertTask is the single-row enqueue statement, built and rebound once.
 	insertTask string
-	enqueues   enqueuer
+	// bulkInsertPGQuery and finishPGQuery are fixed unnest-based statements for
+	// Postgres so batch sizes 1..500 reuse one prepared plan.
+	bulkInsertPGQuery string
+	finishPGQuery     string
+	enqueues          enqueuer
 }
 
 func New(db *sql.DB, opts Options) *Store {
 	s := &Store{db: db, opts: opts}
-	s.insertTask = s.insertTasksQuery(1)
+	s.insertTask = s.rebind(s.insertTasksQuery(1))
+	if opts.Postgres {
+		s.bulkInsertPGQuery = `INSERT INTO tasks (id, workspace_id, queue, state, method, url,
+				headers, body, run_at, max_attempts, timeout_ms, idempotency_key, trace_context,
+				created_at, updated_at, group_id, callback_url, callback_headers, workflow_step_id)
+			SELECT v.id, v.workspace_id, v.queue, v.state, v.method, v.url,
+				v.headers::jsonb, v.body, v.run_at, v.max_attempts, v.timeout_ms, v.idempotency_key, v.trace_context,
+				v.created_at, v.updated_at, v.group_id, v.callback_url, v.callback_headers::jsonb, v.workflow_step_id
+			FROM unnest(
+				$1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[],
+				$7::text[], $8::bytea[], $9::timestamptz[], $10::int[], $11::bigint[], $12::text[], $13::text[],
+				$14::timestamptz[], $15::timestamptz[], $16::text[], $17::text[], $18::text[], $19::text[]
+			) AS v(id, workspace_id, queue, state, method, url,
+				headers, body, run_at, max_attempts, timeout_ms, idempotency_key, trace_context,
+				created_at, updated_at, group_id, callback_url, callback_headers, workflow_step_id)
+			WHERE EXISTS (SELECT 1 FROM queues q WHERE q.workspace_id = v.workspace_id AND q.name = v.queue)
+			ON CONFLICT (workspace_id, queue, idempotency_key) WHERE idempotency_key IS NOT NULL
+			DO NOTHING
+			RETURNING ` + taskColumns
+		s.finishPGQuery = `WITH v AS MATERIALIZED (
+				SELECT * FROM unnest(
+					$1::text[], $2::text[], $3::int[], $4::text[], $5::timestamptz[], $6::int[],
+					$7::text[], $8::text[], $9::timestamptz[], $10::timestamptz[], $11::bigint[],
+					$12::text[], $13::timestamptz[], $14::text[], $15::text[]
+				) AS u(workspace_id, id, attempt_count, next_state, run_at, last_status,
+					last_outcome, last_error, updated_at, finished_at, last_duration_ms,
+					att_id, started_at, resp_body, resp_headers)
+			),
+			updated AS (
+				UPDATE tasks SET
+					state = CASE WHEN tasks.state = 'cancelled' THEN tasks.state ELSE v.next_state END,
+					run_at = COALESCE(v.run_at, tasks.run_at), lease_expires_at = NULL,
+					last_status = v.last_status, last_outcome = v.last_outcome, last_error = v.last_error,
+					updated_at = v.updated_at, last_attempt_at = v.updated_at, last_duration_ms = v.last_duration_ms,
+					finished_at = CASE WHEN tasks.state = 'cancelled' THEN tasks.finished_at ELSE v.finished_at END
+				FROM v
+				WHERE tasks.workspace_id = v.workspace_id AND tasks.id = v.id
+					AND (tasks.lease_expires_at + interval '0') IS NOT NULL AND tasks.attempt_count = v.attempt_count
+				RETURNING tasks.id, tasks.workspace_id, tasks.attempt_count, tasks.state, tasks.retried_at, tasks.created_at,
+					COALESCE(tasks.group_id, '') AS group_id,
+					COALESCE(tasks.callback_url, '') AS callback_url,
+					COALESCE(tasks.workflow_step_id, '') AS workflow_step_id
+			),
+			inserted AS (
+				INSERT INTO attempts (id, task_id, workspace_id, number,
+					started_at, finished_at, status_code, outcome, error, response_body, response_headers, retried_at)
+				SELECT v.att_id, u.id, u.workspace_id, v.attempt_count, v.started_at, v.updated_at,
+					v.last_status, v.last_outcome, v.last_error, v.resp_body, v.resp_headers::jsonb,
+					CASE WHEN u.retried_at IS NOT NULL AND u.retried_at > COALESCE(
+						(SELECT max(a.finished_at) FROM attempts a WHERE a.task_id = u.id), u.created_at)
+					THEN u.retried_at END
+				FROM updated u
+				JOIN v ON v.workspace_id = u.workspace_id AND v.id = u.id AND v.attempt_count = u.attempt_count
+			)
+			SELECT id, state, group_id, callback_url, workflow_step_id FROM updated`
+	}
 	s.enqueues.store = s
 	return s
 }
@@ -56,17 +118,26 @@ func (s *Store) rebind(query string) string {
 	if !s.opts.Postgres {
 		return query
 	}
-	var b strings.Builder
-	n := 0
-	for _, r := range query {
-		if r == '?' {
-			n++
-			b.WriteString("$" + strconv.Itoa(n))
-			continue
-		}
-		b.WriteRune(r)
+	first := strings.IndexByte(query, '?')
+	if first < 0 {
+		return query
 	}
-	return b.String()
+	var b strings.Builder
+	b.Grow(len(query) + 64)
+	var num [16]byte
+	n := 0
+	for {
+		b.WriteString(query[:first])
+		n++
+		b.WriteByte('$')
+		b.Write(strconv.AppendInt(num[:0], int64(n), 10))
+		query = query[first+1:]
+		first = strings.IndexByte(query, '?')
+		if first < 0 {
+			b.WriteString(query)
+			return b.String()
+		}
+	}
 }
 
 // ts converts a time to the dialect's storage type.
@@ -158,6 +229,14 @@ func (s *Store) wake() {
 	if s.opts.Notify != nil {
 		s.opts.Notify()
 	}
+}
+
+func (s *Store) wakeSchedule() {
+	if s.opts.NotifySchedule != nil {
+		s.opts.NotifySchedule()
+		return
+	}
+	s.wake()
 }
 
 // cleanText makes externally sourced text storable: Postgres TEXT rejects
@@ -1017,10 +1096,13 @@ func (s *Store) insertTasks(ctx context.Context, q querier, ws workspace.ID, nts
 // by an earlier task in the same batch, or its queue doesn't exist) is left
 // to createTask, which works out which and what to return.
 func (s *Store) bulkInsert(ctx context.Context, q querier, ws workspace.ID, nts []store.NewTask) ([]store.Task, []bool, error) {
+	if s.opts.Postgres && len(nts) > 1 {
+		return s.bulkInsertPG(ctx, q, ws, nts)
+	}
 	tasks := make([]store.Task, len(nts))
 	created := make([]bool, len(nts))
 	ids := make([]string, len(nts))
-	inserted := map[string]store.Task{}
+	inserted := make(map[string]store.Task, len(nts))
 	// A key used twice in the batch belongs to its first task. Which of two
 	// rows in one statement gets in first is up to the database's plan, so
 	// the later ones are left to createTask.
@@ -1073,6 +1155,139 @@ func (s *Store) bulkInsert(ctx context.Context, q querier, ws workspace.ID, nts 
 		tasks[i], created[i] = inserted[ids[i]]
 	}
 	return tasks, created, nil
+}
+
+// bulkInsertPG inserts a batch of tasks with a single unnest-based prepared
+// statement so varying batch sizes never thrash pgx's statement cache.
+func (s *Store) bulkInsertPG(ctx context.Context, q querier, ws workspace.ID, nts []store.NewTask) ([]store.Task, []bool, error) {
+	tasks := make([]store.Task, len(nts))
+	created := make([]bool, len(nts))
+	ids := make([]string, len(nts))
+	inserted := make(map[string]store.Task, len(nts))
+	keys := map[[2]string]bool{}
+	wsStr := string(ws)
+	pendingStr := string(store.TaskPending)
+	now := time.Now().UTC()
+
+	for lo := 0; lo < len(nts); lo += insertChunk {
+		hi := min(lo+insertChunk, len(nts))
+		capN := hi - lo
+		colID := make([]string, 0, capN)
+		colWS := make([]string, 0, capN)
+		colQueue := make([]string, 0, capN)
+		colState := make([]string, 0, capN)
+		colMethod := make([]string, 0, capN)
+		colURL := make([]string, 0, capN)
+		colHeaders := make([]string, 0, capN)
+		colBody := make([][]byte, 0, capN)
+		colRunAt := make([]time.Time, 0, capN)
+		colMaxAtt := make([]*int, 0, capN)
+		colTimeout := make([]*int64, 0, capN)
+		colIdem := make([]*string, 0, capN)
+		colTrace := make([]*string, 0, capN)
+		colCreated := make([]time.Time, 0, capN)
+		colUpdated := make([]time.Time, 0, capN)
+		colGroup := make([]*string, 0, capN)
+		colCBURL := make([]*string, 0, capN)
+		colCBHeaders := make([]*string, 0, capN)
+		colStep := make([]*string, 0, capN)
+
+		for i := lo; i < hi; i++ {
+			nt := nts[i]
+			if nt.IdempotencyKey != "" {
+				k := [2]string{nt.Queue, nt.IdempotencyKey}
+				if keys[k] {
+					continue
+				}
+				keys[k] = true
+			}
+			headers, err := marshalHeaders(nt.Headers)
+			if err != nil {
+				return nil, nil, err
+			}
+			body := nt.Body
+			if body == nil {
+				body = []byte{}
+			}
+			cbURL, cbHeaders, err := callbackArgs(nt.OnComplete)
+			if err != nil {
+				return nil, nil, err
+			}
+			taskID := id.New("task")
+			ids[i] = taskID
+			colID = append(colID, taskID)
+			colWS = append(colWS, wsStr)
+			colQueue = append(colQueue, nt.Queue)
+			colState = append(colState, pendingStr)
+			colMethod = append(colMethod, nt.Method)
+			colURL = append(colURL, nt.URL)
+			colHeaders = append(colHeaders, headers)
+			colBody = append(colBody, body)
+			colRunAt = append(colRunAt, nt.RunAt.UTC())
+			colMaxAtt = append(colMaxAtt, nt.MaxAttempts)
+			colTimeout = append(colTimeout, nullMillisPtr(nt.Timeout))
+			colIdem = append(colIdem, nullStringPtr(nt.IdempotencyKey))
+			colTrace = append(colTrace, nullStringPtr(nt.TraceContext))
+			colCreated = append(colCreated, now)
+			colUpdated = append(colUpdated, now)
+			colGroup = append(colGroup, nullStringPtr(nt.GroupID))
+			colCBURL = append(colCBURL, nullAnyStringPtr(cbURL))
+			colCBHeaders = append(colCBHeaders, nullAnyStringPtr(cbHeaders))
+			colStep = append(colStep, nullStringPtr(nt.WorkflowStepID))
+		}
+		if len(colID) == 0 {
+			continue
+		}
+		rows, err := q.QueryContext(ctx, s.bulkInsertPGQuery,
+			colID, colWS, colQueue, colState, colMethod, colURL,
+			colHeaders, colBody, colRunAt, colMaxAtt, colTimeout, colIdem, colTrace,
+			colCreated, colUpdated, colGroup, colCBURL, colCBHeaders, colStep)
+		if err != nil {
+			return nil, nil, err
+		}
+		for rows.Next() {
+			t, err := scanTask(rows)
+			if err != nil {
+				rows.Close()
+				return nil, nil, err
+			}
+			inserted[t.ID] = t
+		}
+		if err := rows.Close(); err != nil {
+			return nil, nil, err
+		}
+		if err := rows.Err(); err != nil {
+			return nil, nil, err
+		}
+	}
+	for i := range nts {
+		tasks[i], created[i] = inserted[ids[i]]
+	}
+	return tasks, created, nil
+}
+
+func nullStringPtr(s string) *string {
+	if s == "" {
+		return nil
+	}
+	s = cleanText(s)
+	return &s
+}
+
+func nullAnyStringPtr(v any) *string {
+	s, ok := v.(string)
+	if !ok {
+		return nil
+	}
+	return &s
+}
+
+func nullMillisPtr(d *time.Duration) *int64 {
+	if d == nil {
+		return nil
+	}
+	ms := d.Milliseconds()
+	return &ms
 }
 
 // insertTasksQuery inserts n tasks, each if its queue exists and its
@@ -1587,6 +1802,9 @@ func (s *Store) FinishAttempt(ctx context.Context, ws workspace.ID, r store.Atte
 const finishChunk = 100
 
 func (s *Store) FinishAttempts(ctx context.Context, rs []store.FinishedAttempt) ([]store.FinishOutcome, error) {
+	if s.opts.Postgres {
+		return s.finishAttemptsPG(ctx, rs)
+	}
 	type row struct {
 		update, insert []any
 	}
@@ -1694,7 +1912,7 @@ func (s *Store) FinishAttempts(ctx context.Context, rs []store.FinishedAttempt) 
 					started_at, finished_at, status_code, outcome, error, response_body, response_headers, retried_at)
 				SELECT v.column1, v.column2, v.column3, v.column4, v.column5, v.column6,
 					v.column7, v.column8, v.column9, v.column10, v.column11,
-					CASE WHEN t.retried_at > COALESCE(
+					CASE WHEN t.retried_at IS NOT NULL AND t.retried_at > COALESCE(
 						(SELECT max(a.finished_at) FROM attempts a WHERE a.task_id = t.id), t.created_at)
 					THEN t.retried_at END
 				FROM (VALUES `+repeatRows(insertCols, n)+`) AS v
@@ -1702,6 +1920,136 @@ func (s *Store) FinishAttempts(ctx context.Context, rs []store.FinishedAttempt) 
 				return err
 			}
 		}
+		cb, err := s.taskCallbacks(ctx, tx, withCallback)
+		if err != nil {
+			return err
+		}
+		var events []stepEvent
+		for i, r := range rs {
+			stepID, ok := stepTasks[r.TaskID]
+			if !ok || out[i].Err != nil {
+				continue
+			}
+			e := stepEvent{stepID: stepID, state: out[i].State, reason: r.Error}
+			if e.state == store.TaskSucceeded {
+				e.waitFor = headerValue(r.ResponseHeaders, store.WaitForHeader)
+			} else if e.reason == "" {
+				e.reason = "its task failed"
+			}
+			events = append(events, e)
+		}
+		en, err := s.finishGroupsAndSteps(ctx, tx, counts, events)
+		callbacks = cb || en
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	if callbacks {
+		s.wake()
+	}
+	return out, nil
+}
+
+// finishAttemptsPG records a batch of attempt outcomes using a single
+// unnest-based writable CTE statement so varying batch sizes reuse one
+// prepared plan in pgx and save an extra round-trip per batch.
+func (s *Store) finishAttemptsPG(ctx context.Context, rs []store.FinishedAttempt) ([]store.FinishOutcome, error) {
+	n := len(rs)
+	uWS := make([]string, n)
+	uID := make([]string, n)
+	uNum := make([]int, n)
+	uNext := make([]string, n)
+	uRunAt := make([]*time.Time, n)
+	uStatus := make([]*int, n)
+	uOutcome := make([]string, n)
+	uErr := make([]*string, n)
+	uUpdated := make([]time.Time, n)
+	uFinished := make([]*time.Time, n)
+	uDuration := make([]int64, n)
+	uAttID := make([]string, n)
+	uStarted := make([]time.Time, n)
+	uRespBody := make([]*string, n)
+	uRespHeaders := make([]string, n)
+
+	for i, r := range rs {
+		switch r.NextState {
+		case store.TaskPending:
+			t := r.RunAt.UTC()
+			uRunAt[i] = &t
+		case store.TaskSucceeded, store.TaskFailed:
+			t := r.FinishedAt.UTC()
+			uFinished[i] = &t
+		default:
+			return nil, fmt.Errorf("invalid next state %q", r.NextState)
+		}
+		respHeaders, err := marshalHeaders(r.ResponseHeaders)
+		if err != nil {
+			return nil, err
+		}
+		uWS[i] = string(r.Workspace)
+		uID[i] = r.TaskID
+		uNum[i] = r.Number
+		uNext[i] = string(r.NextState)
+		uStatus[i] = r.StatusCode
+		uOutcome[i] = string(r.Outcome)
+		uErr[i] = nullStringPtr(r.Error)
+		uUpdated[i] = r.FinishedAt.UTC()
+		uDuration[i] = s.durationMillis(r.Attempt)
+		uAttID[i] = id.New("att")
+		uStarted[i] = r.StartedAt.UTC()
+		uRespBody[i] = nullStringPtr(r.ResponseBody)
+		uRespHeaders[i] = respHeaders
+	}
+
+	out := make([]store.FinishOutcome, len(rs))
+	var callbacks bool
+	err := s.inTx(ctx, func(tx *sql.Tx) error {
+		counts := groupCounts{}
+		var withCallback []string
+		stepTasks := map[string]string{}
+
+		res, err := tx.QueryContext(ctx, s.finishPGQuery,
+			uWS, uID, uNum, uNext, uRunAt, uStatus, uOutcome, uErr, uUpdated, uFinished, uDuration,
+			uAttID, uStarted, uRespBody, uRespHeaders)
+		if err != nil {
+			return err
+		}
+		states := make(map[string]store.TaskState, n)
+		for res.Next() {
+			var taskID, groupID, cbURL, stepID string
+			var state store.TaskState
+			if err := res.Scan(&taskID, &state, &groupID, &cbURL, &stepID); err != nil {
+				res.Close()
+				return err
+			}
+			states[taskID] = state
+			if state != store.TaskCancelled {
+				counts.move(groupID, store.TaskRunning, state, 1)
+				if cbURL != "" && state.Finished() {
+					withCallback = append(withCallback, taskID)
+				}
+				if stepID != "" && state.Finished() {
+					stepTasks[taskID] = stepID
+				}
+			}
+		}
+		if err := res.Close(); err != nil {
+			return err
+		}
+		if err := res.Err(); err != nil {
+			return err
+		}
+
+		for i, r := range rs {
+			state, ok := states[r.TaskID]
+			if !ok {
+				out[i].Err = store.ErrLeaseLost
+				continue
+			}
+			out[i].State = state
+		}
+
 		cb, err := s.taskCallbacks(ctx, tx, withCallback)
 		if err != nil {
 			return err

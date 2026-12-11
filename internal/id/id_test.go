@@ -49,3 +49,17 @@ func TestMonotonic(t *testing.T) {
 		prev = got
 	}
 }
+
+func BenchmarkNew(b *testing.B) {
+	for b.Loop() {
+		_ = New("task")
+	}
+}
+
+func BenchmarkNewParallel(b *testing.B) {
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			_ = New("task")
+		}
+	})
+}
