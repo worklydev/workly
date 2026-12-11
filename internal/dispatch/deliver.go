@@ -252,10 +252,36 @@ func (d deliverer) send(ctx context.Context, method, url string, body []byte, ti
 	}
 	defer resp.Body.Close()
 
-	var bodyBuf [maxResponseBody]byte
-	n, _ := io.ReadFull(resp.Body, bodyBuf[:])
-	if n == maxResponseBody {
-		_, _ = io.CopyN(io.Discard, resp.Body, maxDrain)
+	var (
+		bodyBuf [maxResponseBody]byte
+		n       int
+		readErr error
+	)
+	for n < len(bodyBuf) {
+		var k int
+		k, readErr = resp.Body.Read(bodyBuf[n:])
+		n += k
+		if readErr != nil {
+			break
+		}
+	}
+	if readErr != nil && !errors.Is(readErr, io.EOF) {
+		r.outcome, r.err = classifyError(reqCtx, ctx, readErr, timeout)
+		r.finished = time.Now()
+		r.status = resp.StatusCode
+		if n > 0 {
+			r.body = string(bodyBuf[:n])
+		}
+		return r
+	}
+	if n == maxResponseBody && readErr == nil {
+		if _, drainErr := io.CopyN(io.Discard, resp.Body, maxDrain); drainErr != nil && !errors.Is(drainErr, io.EOF) {
+			r.outcome, r.err = classifyError(reqCtx, ctx, drainErr, timeout)
+			r.finished = time.Now()
+			r.status = resp.StatusCode
+			r.body = string(bodyBuf[:n])
+			return r
+		}
 	}
 	r.finished = time.Now()
 

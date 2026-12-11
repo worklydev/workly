@@ -1058,7 +1058,22 @@ func (s *Store) CreateTasks(ctx context.Context, ws workspace.ID, nts []store.Ne
 		// around it: that saves two round trips out of three.
 		err = create(s.db)
 	} else {
-		err = s.inTx(ctx, func(tx *sql.Tx) error { return create(tx) })
+		for attempt := range 2 {
+			err = s.inTx(ctx, func(tx *sql.Tx) error { return create(tx) })
+			if !isForeignKeyViolation(err) {
+				break
+			}
+			// A concurrent DeleteQueue removed the queue between EXISTS and
+			// the FK check. Without autoCreateQueue, report ErrNotFound; with
+			// it, retry once in a fresh transaction now that the delete committed.
+			if !autoCreateQueue {
+				err = store.ErrNotFound
+				break
+			}
+			if attempt == 1 {
+				err = store.ErrNotFound
+			}
+		}
 	}
 	if err != nil {
 		return nil, nil, err
@@ -1329,6 +1344,14 @@ func (s *Store) taskArgs(ws workspace.ID, nt store.NewTask) (string, []any, erro
 		cbURL, cbHeaders, nullString(nt.WorkflowStepID)}, nil
 }
 
+// isForeignKeyViolation reports a Postgres foreign_key_violation (23503),
+// which happens on INSERT INTO tasks when a concurrent DeleteQueue commits
+// between the WHERE EXISTS check and the FK trigger.
+func isForeignKeyViolation(err error) bool {
+	var pg interface{ SQLState() string }
+	return errors.As(err, &pg) && pg.SQLState() == "23503"
+}
+
 // createTask inserts a task, or returns the task with the same idempotency
 // key. A missing queue is created if autoCreateQueue is set, and is
 // ErrNotFound otherwise.
@@ -1341,6 +1364,23 @@ func (s *Store) createTask(ctx context.Context, q querier, ws workspace.ID, nt s
 		t, err := scanTask(s.queryRow(ctx, q, s.insertTask, args...))
 		if err == nil {
 			return t, true, nil
+		}
+		if isForeignKeyViolation(err) {
+			if q != s.db {
+				// Inside a Postgres transaction, the FK error aborted the tx.
+				if !autoCreateQueue {
+					return store.Task{}, false, store.ErrNotFound
+				}
+				return store.Task{}, false, err
+			}
+			// Outside a transaction, handle just like a missing queue.
+			if !autoCreateQueue || createdQueue {
+				return store.Task{}, false, store.ErrNotFound
+			}
+			if err := s.upsertQueue(ctx, q, ws, nt.Queue, store.DefaultQueueConfig(), false); err != nil {
+				return store.Task{}, false, err
+			}
+			continue
 		}
 		if !errors.Is(err, sql.ErrNoRows) {
 			return store.Task{}, false, err

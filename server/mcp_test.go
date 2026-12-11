@@ -1,9 +1,11 @@
 package server_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -1010,5 +1012,91 @@ func TestMCPDocs(t *testing.T) {
 
 	if text, isError := c.callRaw("get_docs", map[string]any{"page": "nope"}); !isError || !strings.Contains(text, "page") {
 		t.Errorf("unknown page = %q, error %v", text, isError)
+	}
+}
+
+// TestMCPWaitForExitsOnShutdown verifies that an active 60s wait_for_task
+// returns promptly when the server shuts down rather than blocking
+// srv.Shutdown until ShutdownTimeout.
+func TestMCPWaitForExitsOnShutdown(t *testing.T) {
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	defer target.Close()
+	defer close(release)
+
+	ready := make(chan net.Addr, 1)
+	srv := newServer(t, server.Options{
+		Addr:            "127.0.0.1:0",
+		MCP:             server.MCPFull,
+		ShutdownTimeout: 3 * time.Second,
+		OnReady:         func(addr net.Addr) { ready <- addr },
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() { runDone <- srv.Run(ctx) }()
+	base := "http://" + (<-ready).String()
+
+	callMCP := func(name string, args map[string]any) map[string]any {
+		t.Helper()
+		body, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+			"params": map[string]any{"name": name, "arguments": args},
+		})
+		resp, err := http.Post(base+"/mcp", "application/json", bytes.NewReader(body))
+		if err != nil {
+			t.Fatalf("POST /mcp %s: %v", name, err)
+		}
+		defer resp.Body.Close()
+		var rpc struct {
+			Result struct {
+				Content []struct{ Text string } `json:"content"`
+			} `json:"result"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&rpc); err != nil {
+			t.Fatalf("decode %s: %v", name, err)
+		}
+		var out map[string]any
+		if len(rpc.Result.Content) > 0 {
+			_ = json.Unmarshal([]byte(rpc.Result.Content[0].Text), &out)
+		}
+		return out
+	}
+
+	task := callMCP("enqueue_task", map[string]any{"queue": "slow", "url": target.URL})
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("delivery did not start")
+	}
+
+	waitRes := make(chan map[string]any, 1)
+	go func() {
+		waitRes <- callMCP("wait_for_task", map[string]any{"id": task["id"], "timeout_seconds": 60})
+	}()
+	// Give wait_for_task a moment to enter its select.
+	time.Sleep(100 * time.Millisecond)
+
+	begin := time.Now()
+	cancel()
+	select {
+	case got := <-waitRes:
+		if got["reason_code"] != "shutdown" {
+			t.Fatalf("wait_for_task on shutdown = %v, want reason_code=shutdown", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("wait_for_task did not exit promptly on server shutdown")
+	}
+	if err := <-runDone; err != nil {
+		t.Fatalf("Run shutdown error (took %v): %v", time.Since(begin), err)
 	}
 }

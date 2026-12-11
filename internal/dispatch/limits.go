@@ -3,6 +3,7 @@ package dispatch
 import (
 	"context"
 	"math"
+	"sync"
 	"time"
 
 	"github.com/worklydev/workly/internal/store"
@@ -117,36 +118,81 @@ func (d *Dispatcher) workspaceState(ws workspace.ID) *workspaceState {
 	return st
 }
 
+const (
+	// limitRetryBackoff is how soon a failed workspace limit lookup is retried,
+	// so a transient error doesn't leave a new workspace unlimited for a full
+	// limitTTL while still avoiding hammering a failing lookup every tick.
+	limitRetryBackoff = 5 * time.Second
+	// maxConcurrentLimitLookups caps concurrent WorkspaceMaxInFlight calls.
+	maxConcurrentLimitLookups = 8
+)
+
 // refreshLimits looks up the caps of the queues' workspaces that are new or
-// older than limitTTL. A failed lookup keeps the previous cap until the next
-// try, rather than stopping the workspace's deliveries.
+// older than limitTTL. Lookups run concurrently so slow responses don't stack
+// serially on the dispatch loop. A failed lookup keeps the previous cap and
+// retries after limitRetryBackoff.
 func (d *Dispatcher) refreshLimits(ctx context.Context, queues []store.Queue, now time.Time) {
 	lookup := d.opts.WorkspaceMaxInFlight
 	if lookup == nil {
 		return
 	}
 	var stale []workspace.ID
+	seen := map[workspace.ID]struct{}{}
 	d.mu.Lock()
 	for _, q := range queues {
+		if _, ok := seen[q.WorkspaceID]; ok {
+			continue
+		}
 		st := d.workspaceState(q.WorkspaceID)
 		if now.Sub(st.checked) >= limitTTL {
-			st.checked = now // once per round, however many queues it has
+			seen[q.WorkspaceID] = struct{}{}
 			stale = append(stale, q.WorkspaceID)
 		}
 	}
 	d.mu.Unlock()
-	for _, ws := range stale {
-		lctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		limit, err := lookup(lctx, ws)
-		cancel()
-		if err != nil {
-			d.log.Warn("could not look up a workspace's delivery limit", "workspace", ws, "err", err)
-			continue
-		}
-		d.mu.Lock()
-		d.workspaceState(ws).limit = max(0, limit)
-		d.mu.Unlock()
+	if len(stale) == 0 {
+		return
 	}
+	if len(stale) == 1 {
+		d.refreshWorkspaceLimit(ctx, lookup, stale[0], now)
+		return
+	}
+	sem := make(chan struct{}, maxConcurrentLimitLookups)
+	var wg sync.WaitGroup
+loop:
+	for _, ws := range stale {
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			break loop
+		}
+		wg.Go(func() {
+			defer func() { <-sem }()
+			if ctx.Err() != nil {
+				return
+			}
+			d.refreshWorkspaceLimit(ctx, lookup, ws, now)
+		})
+	}
+	wg.Wait()
+}
+
+func (d *Dispatcher) refreshWorkspaceLimit(ctx context.Context, lookup func(context.Context, workspace.ID) (int, error), ws workspace.ID, now time.Time) {
+	lctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	limit, err := lookup(lctx, ws)
+	cancel()
+	if err != nil {
+		d.log.Warn("could not look up a workspace's delivery limit", "workspace", ws, "err", err)
+		d.mu.Lock()
+		d.workspaceState(ws).checked = now.Add(-limitTTL + limitRetryBackoff)
+		d.mu.Unlock()
+		return
+	}
+	d.mu.Lock()
+	st := d.workspaceState(ws)
+	st.limit = max(0, limit)
+	st.checked = now
+	d.mu.Unlock()
 }
 
 // workspaceRoom is how many more deliveries ws's cap allows.

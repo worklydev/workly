@@ -5,10 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"time"
 
 	"github.com/worklydev/workly/internal/alert"
 	"github.com/worklydev/workly/internal/store"
 )
+
+const testAlertTimeout = 20 * time.Second
 
 func alertChannelNotFound(id string) error {
 	return &apiError{http.StatusNotFound, "alert_channel_not_found", fmt.Sprintf("alert channel %q does not exist", id)}
@@ -87,7 +90,9 @@ func (h Handlers) TestAlertChannel(ctx context.Context, req TestAlertChannelRequ
 	if err != nil {
 		return nil, err
 	}
-	if err := h.Alerts.Test(ctx, name, c); err != nil {
+	testCtx, cancel := context.WithTimeout(ctx, testAlertTimeout)
+	defer cancel()
+	if err := h.Alerts.Test(testCtx, name, c); err != nil {
 		return nil, &apiError{http.StatusBadGateway, "alert_failed", "the test alert wasn't sent: " + err.Error()}
 	}
 	return TestAlertChannel204Response{}, nil

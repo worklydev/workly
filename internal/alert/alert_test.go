@@ -597,3 +597,113 @@ func TestAutoPausedOrderedAndDrainedOnStop(t *testing.T) {
 		t.Fatalf("alerts arrived out of order: %q", posted)
 	}
 }
+
+func TestSMTPSendRespectsCancelAfterDial(t *testing.T) {
+	// Accept TCP connection and stall without sending an SMTP banner.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		if c, err := ln.Accept(); err == nil {
+			accepted <- c
+		}
+	}()
+	defer func() {
+		select {
+		case c := <-accepted:
+			c.Close()
+		default:
+		}
+	}()
+
+	s, err := NewSMTP("smtp://"+ln.Addr().String(), "alerts@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		cancel()
+	}()
+	start := time.Now()
+	err = s.Send(ctx, workspace.Default, Email{To: "ops@example.com", Subject: "Hi", Text: "Test"})
+	if err == nil {
+		t.Fatal("expected error after cancelling context")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("SMTP.Send took %v after cancel, want < 2s", elapsed)
+	}
+}
+
+func TestNotifierCheckConcurrentWorkspaces(t *testing.T) {
+	ctx := t.Context()
+	st, err := sqlite.Open(filepath.Join(t.TempDir(), "workly.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	if err := st.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	wsA, wsB := workspace.ID("ws_a"), workspace.ID("ws_b")
+	for _, ws := range []workspace.ID{wsA, wsB} {
+		if _, err := st.EnsureWorkspace(ctx, ws, string(ws)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.CreateAlertChannel(ctx, ws, store.AlertSlack, SlackPrefix+"services/"+string(ws)); err != nil {
+			t.Fatal(err)
+		}
+		task, _, err := st.CreateTask(ctx, ws, store.NewTask{Queue: "q", Method: "POST", URL: "http://example.test", RunAt: time.Now()}, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		q, _ := st.GetQueue(ctx, ws, "q")
+		claimed, err := st.ClaimTasks(ctx, q, 1, time.Now(), time.Minute)
+		if err != nil || len(claimed) != 1 {
+			t.Fatalf("ClaimTasks: %v", err)
+		}
+		if _, err := st.FinishAttempt(ctx, ws, store.AttemptResult{
+			Attempt:   store.Attempt{TaskID: task.ID, Number: 1, StartedAt: time.Now(), FinishedAt: time.Now(), Outcome: store.OutcomeHTTPError, Error: "HTTP 500"},
+			NextState: store.TaskFailed,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	releaseA := make(chan struct{})
+	bNotified := make(chan struct{}, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "ws_a") {
+			<-releaseA
+			return
+		}
+		select {
+		case bNotified <- struct{}{}:
+		default:
+		}
+	}))
+	defer srv.Close()
+
+	sender := NewSender(nil, "http://workly.test")
+	sender.Client.Transport = to(srv)
+	n := &Notifier{Store: st, Sender: sender, Logger: slog.New(slog.DiscardHandler), Cooldown: time.Hour, Settle: time.Nanosecond}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		n.Check(ctx, time.Now().Add(time.Second))
+	}()
+
+	// ws_b must be notified while ws_a is still blocked.
+	select {
+	case <-bNotified:
+	case <-time.After(3 * time.Second):
+		close(releaseA)
+		t.Fatal("ws_b alert was head-of-line blocked by slow ws_a webhook")
+	}
+	close(releaseA)
+	<-done
+}
