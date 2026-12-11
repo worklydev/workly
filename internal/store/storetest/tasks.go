@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -646,5 +647,42 @@ func testListTasksSorted(t *testing.T, open func() store.Store) {
 		if _, _, err := s.ListTasks(ctx, ws, f); !errors.Is(err, store.ErrInvalidCursor) {
 			t.Errorf("ListTasks(%+v) err = %v, want ErrInvalidCursor", f, err)
 		}
+	}
+}
+
+// testCreateTaskDeleteQueueRace verifies that concurrent CreateTask and
+// CreateTasks racing with DeleteQueue never surface raw Postgres FK violations
+// (SQLSTATE 23503) — callers get either nil or store.ErrNotFound.
+func testCreateTaskDeleteQueueRace(t *testing.T, open func() store.Store) {
+	s := seeded(t, open)
+	ctx, ws := t.Context(), workspace.Default
+	nt := store.NewTask{Queue: "ephemeral", Method: "POST", URL: "http://example.test", RunAt: now()}
+
+	for range 15 {
+		if _, _, err := s.PutQueue(ctx, ws, "ephemeral", store.DefaultQueueConfig()); err != nil {
+			t.Fatalf("PutQueue: %v", err)
+		}
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			err := s.DeleteQueue(ctx, ws, "ephemeral")
+			if err != nil && !errors.Is(err, store.ErrNotFound) {
+				t.Errorf("DeleteQueue: %v", err)
+			}
+		})
+		for _, autoCreate := range []bool{false, true} {
+			wg.Go(func() {
+				_, _, err := s.CreateTask(ctx, ws, nt, autoCreate)
+				if err != nil && !errors.Is(err, store.ErrNotFound) {
+					t.Errorf("CreateTask(autoCreate=%v): %v", autoCreate, err)
+				}
+			})
+			wg.Go(func() {
+				_, _, err := s.CreateTasks(ctx, ws, []store.NewTask{nt, nt}, autoCreate)
+				if err != nil && !errors.Is(err, store.ErrNotFound) {
+					t.Errorf("CreateTasks(autoCreate=%v): %v", autoCreate, err)
+				}
+			})
+		}
+		wg.Wait()
 	}
 }

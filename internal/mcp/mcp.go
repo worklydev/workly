@@ -22,6 +22,8 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+
+	"github.com/worklydev/workly/internal/live"
 )
 
 // Mode sets which tools are served.
@@ -56,6 +58,9 @@ type Options struct {
 	ModeFor func(*http.Request) Mode
 	Version string
 	Logger  *slog.Logger
+	// Live, if set, wakes wait_for_task / wait_for_run on workspace changes
+	// and ends active waits promptly when the server shuts down.
+	Live *live.Hub
 }
 
 // Protocol versions this server speaks, newest first.
@@ -63,7 +68,7 @@ var protocolVersions = []string{"2025-11-25", "2025-06-18", "2025-03-26"}
 
 // NewHandler serves the MCP endpoint.
 func NewHandler(opts Options) http.Handler {
-	s := &server{opts: opts, api: apiClient{h: opts.API}, full: allTools()}
+	s := &server{opts: opts, api: apiClient{h: opts.API, live: opts.Live}, full: allTools()}
 	for _, t := range s.full {
 		if t.Annotations.ReadOnlyHint {
 			s.readOnly = append(s.readOnly, t)

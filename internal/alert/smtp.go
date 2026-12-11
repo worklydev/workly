@@ -78,15 +78,22 @@ func (s *SMTP) Send(ctx context.Context, _ workspace.ID, e Email) error {
 	}
 	serverName, _, _ := net.SplitHostPort(s.host)
 	var d net.Dialer
-	conn, err := d.DialContext(ctx, "tcp", s.host)
+	rawConn, err := d.DialContext(ctx, "tcp", s.host)
 	if err != nil {
 		return err
 	}
+	// Interrupt any blocked SMTP/TLS read or write immediately if ctx is
+	// cancelled after dialing (e.g. client disconnect or server shutdown).
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = rawConn.SetDeadline(time.Now())
+	})
+	defer stopCancel()
 	if deadline, ok := ctx.Deadline(); ok {
-		_ = conn.SetDeadline(deadline)
+		_ = rawConn.SetDeadline(deadline)
 	} else {
-		_ = conn.SetDeadline(time.Now().Add(time.Minute))
+		_ = rawConn.SetDeadline(time.Now().Add(time.Minute))
 	}
+	conn := rawConn
 	if s.implicit {
 		conn = tls.Client(conn, &tls.Config{ServerName: serverName})
 	}

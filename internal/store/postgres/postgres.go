@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"strings"
 	"sync"
 	"time"
 
@@ -49,13 +50,26 @@ type Store struct {
 
 var _ store.Store = (*Store)(nil)
 
+// minDefaultPoolConns ensures small pods (1-4 vCPUs) keep connections free for
+// FinishAttempts, ClaimTasks, notifier, and API reads even when all 4 enqueuer
+// writers are busy. Callers that explicitly pass pool_max_conns in the URL
+// keep their chosen value.
+const minDefaultPoolConns int32 = 8
+
 // Open creates a connection pool. It does not connect until first use.
 func Open(ctx context.Context, url string) (*Store, error) {
 	migrations, err := loadMigrations()
 	if err != nil {
 		return nil, err
 	}
-	pool, err := pgxpool.New(ctx, url)
+	cfg, err := pgxpool.ParseConfig(url)
+	if err != nil {
+		return nil, fmt.Errorf("postgres: %w", err)
+	}
+	if !strings.Contains(url, "pool_max_conns") && cfg.MaxConns < minDefaultPoolConns {
+		cfg.MaxConns = minDefaultPoolConns
+	}
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("postgres: %w", err)
 	}

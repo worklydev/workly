@@ -5,6 +5,7 @@ import (
 	"context"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/worklydev/workly/internal/store"
@@ -45,6 +46,10 @@ const lookback = 24 * time.Hour
 
 // sendTimeout bounds each message.
 const sendTimeout = 20 * time.Second
+
+// maxConcurrentAlertWorkspaces bounds how many workspaces Check notifies at
+// once so one slow Slack webhook or SMTP server cannot stall all others.
+const maxConcurrentAlertWorkspaces = 8
 
 // Run checks for failures every Interval and delivers queued auto-pause alerts
 // until ctx is cancelled.
@@ -127,12 +132,25 @@ func (n *Notifier) Check(ctx context.Context, now time.Time) {
 		}
 		byWorkspace[c.WorkspaceID] = append(byWorkspace[c.WorkspaceID], c)
 	}
+	sem := make(chan struct{}, maxConcurrentAlertWorkspaces)
+	var wg sync.WaitGroup
+loop:
 	for _, ws := range order {
-		if ctx.Err() != nil {
-			return
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			break loop
 		}
-		n.checkWorkspace(ctx, ws, byWorkspace[ws], now)
+		chs := byWorkspace[ws]
+		wg.Go(func() {
+			defer func() { <-sem }()
+			if ctx.Err() != nil {
+				return
+			}
+			n.checkWorkspace(ctx, ws, chs, now)
+		})
 	}
+	wg.Wait()
 }
 
 func (n *Notifier) checkWorkspace(ctx context.Context, ws workspace.ID, channels []store.AlertChannel, now time.Time) {
@@ -170,24 +188,30 @@ func (n *Notifier) checkWorkspace(ctx context.Context, ws workspace.ID, channels
 	}
 
 	m := failureMessage(name, failures, n.Sender.Links, w.Cooldown)
-	sent, tried := 0, 0
+	var (
+		sent, tried atomic.Int32
+		sendWG      sync.WaitGroup
+	)
 	for _, c := range channels {
 		if !n.Sender.CanSend(c) {
 			continue
 		}
-		tried++
-		sendCtx, cancel := context.WithTimeout(ctx, sendTimeout)
-		err := n.Sender.Send(sendCtx, c, m)
-		cancel()
-		if err != nil {
-			log.Warn("could not send alert", "channel_id", c.ID, "type", c.Type, "err", err)
-			continue
-		}
-		sent++
+		tried.Add(1)
+		sendWG.Go(func() {
+			sendCtx, cancel := context.WithTimeout(ctx, sendTimeout)
+			err := n.Sender.Send(sendCtx, c, m)
+			cancel()
+			if err != nil {
+				log.Warn("could not send alert", "channel_id", c.ID, "type", c.Type, "err", err)
+				return
+			}
+			sent.Add(1)
+		})
 	}
+	sendWG.Wait()
 	// If no channel took it, the next check tries again, with any newer
 	// failures. Otherwise channels that missed it miss it.
-	if tried > 0 && sent == 0 {
+	if tried.Load() > 0 && sent.Load() == 0 {
 		return
 	}
 	subjects := make([]store.AlertSubject, len(failures))
@@ -198,7 +222,7 @@ func (n *Notifier) checkWorkspace(ctx context.Context, ws workspace.ID, channels
 		log.Warn("could not record alerts", "err", err)
 		return
 	}
-	log.Info("sent alert", "subjects", len(subjects), "channels", sent)
+	log.Info("sent alert", "subjects", len(subjects), "channels", sent.Load())
 }
 
 // WorkspaceName names the workspace in alerts, unless it's the only one.

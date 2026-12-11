@@ -8,12 +8,15 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+
+	"github.com/worklydev/workly/internal/live"
 )
 
 // apiClient calls the /v1 handler in-process. Requests carry the /mcp
 // request's context, and with it the workspace resolved from its credentials.
 type apiClient struct {
-	h http.Handler
+	h    http.Handler
+	live *live.Hub
 }
 
 // apiError is an error response from the API, in its stable shape.

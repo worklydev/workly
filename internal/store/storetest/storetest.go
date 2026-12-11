@@ -78,6 +78,7 @@ func Run(t *testing.T, factory Factory) {
 		{"GroupControls", testGroupControls},
 		{"GroupDeleteQueue", testGroupDeleteQueue},
 		{"GroupConcurrency", testGroupConcurrency},
+		{"CreateTaskDeleteQueueRace", testCreateTaskDeleteQueueRace},
 		{"DeleteFinishedGroups", testDeleteFinishedGroups},
 		{"TaskCallbacks", testTaskCallbacks},
 		{"RunCallbacks", testRunCallbacks},
