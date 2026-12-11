@@ -16,6 +16,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/worklydev/workly/internal/workspace"
 )
 
 type tool struct {
@@ -482,21 +484,44 @@ var waitForTask = newTool("wait_for_task", "Wait for task",
 // deadline, as a reason_code and a reason, or returns "" if it may be.
 type heldUp func(ctx context.Context, api apiClient, v map[string]any, deadline time.Time) (code, reason string, err error)
 
-// waitFor polls a task or run at path until it has been attempted or has
+// waitFor waits for a task or run at path until it has been attempted or has
 // finished, for wait_for_task and wait_for_run; kind names it in the result.
+// When api.live is set, it subscribes to workspace changes instead of polling
+// aggressively and exits promptly on server shutdown.
 // held, if not nil, ends the wait early when nothing can happen before it
 // would time out, so an agent isn't kept waiting for a paused queue.
-func waitFor(ctx context.Context, api apiClient, timeoutSeconds float64, kind, path string, view func(map[string]any) map[string]any, held heldUp) (any, error) {
+func waitFor(parentCtx context.Context, api apiClient, timeoutSeconds float64, kind, path string, view func(map[string]any) map[string]any, held heldUp) (any, error) {
 	timeout := time.Duration(min(cmp.Or(timeoutSeconds, 30), 60) * float64(time.Second))
 	deadline := time.Now().Add(timeout)
-	ctx, cancel := context.WithDeadline(ctx, deadline)
+	ctx, cancel := context.WithDeadline(parentCtx, deadline)
 	defer cancel()
+
+	var (
+		changes <-chan struct{}
+		stopped <-chan struct{}
+		step    = pollInterval
+	)
+	if api.live != nil {
+		ws, _ := workspace.FromContext(parentCtx)
+		var unsub func()
+		changes, unsub = api.live.Subscribe(ws)
+		defer unsub()
+		stopped = api.live.Stopped()
+		// Fallback poll in case a notice is dropped or the hub isn't running.
+		step = 2 * time.Second
+	}
+
 	var v map[string]any
 	checked := false
 	for {
 		err := api.do(ctx, "GET", path, nil, nil, &v)
-		if err != nil && ctx.Err() == nil {
-			return nil, err
+		if err != nil {
+			if parentCtx.Err() != nil {
+				return nil, parentCtx.Err()
+			}
+			if ctx.Err() == nil {
+				return nil, err
+			}
 		}
 		if err == nil && (attempted(v) || finished(v)) {
 			break
@@ -504,25 +529,48 @@ func waitFor(ctx context.Context, api apiClient, timeoutSeconds float64, kind, p
 		if err == nil && held != nil && !checked {
 			checked = true
 			code, reason, err := held(ctx, api, v, deadline)
-			if err != nil && ctx.Err() == nil {
-				return nil, err
+			if err != nil {
+				if parentCtx.Err() != nil {
+					return nil, parentCtx.Err()
+				}
+				if ctx.Err() == nil {
+					return nil, err
+				}
 			}
 			if code != "" {
 				return waitResult(kind, view(v), code, reason), nil
 			}
 		}
+		timer := time.NewTimer(step)
 		select {
+		case <-parentCtx.Done():
+			timer.Stop()
+			return nil, parentCtx.Err()
+		case <-stopped:
+			timer.Stop()
+			if v == nil {
+				return nil, context.Canceled
+			}
+			return waitResult(kind, view(v), "shutdown", "server is shutting down"), nil
 		case <-ctx.Done():
+			timer.Stop()
+			if v == nil {
+				return nil, ctx.Err()
+			}
 			if v["state"] == "running" {
 				return waitResult(kind, view(v), "running", fmt.Sprintf("an attempt is in flight but hadn't finished after %v", timeout)), nil
 			}
 			return waitResult(kind, view(v), "timeout", fmt.Sprintf("no attempt within %v: it is due but hasn't been delivered yet", timeout)), nil
-		case <-time.After(pollInterval):
+		case <-changes:
+			timer.Stop()
+		case <-timer.C:
 		}
 	}
 	out := map[string]any{"attempted": attempted(v), "finished": finished(v), kind: view(v), "latest_attempt": nil}
 	if attempted(v) {
-		latest, err := latestAttempt(context.WithoutCancel(ctx), api, path+"/attempts")
+		latestCtx, cancelLatest := context.WithTimeout(context.WithoutCancel(parentCtx), 5*time.Second)
+		latest, err := latestAttempt(latestCtx, api, path+"/attempts")
+		cancelLatest()
 		if err != nil {
 			return nil, err
 		}

@@ -120,7 +120,7 @@ func NewHandler(opts Options) http.Handler {
 		writeError(w, http.StatusNotFound, "not_found", "no such endpoint: "+r.Method+" "+r.URL.Path)
 	})
 	if opts.MCP != mcp.Off {
-		mux.Handle("/mcp", mcp.NewHandler(mcp.Options{API: mux, Mode: opts.MCP, ModeFor: opts.MCPModeFor, Version: opts.Version, Logger: opts.Logger}))
+		mux.Handle("/mcp", mcp.NewHandler(mcp.Options{API: mux, Mode: opts.MCP, ModeFor: opts.MCPModeFor, Version: opts.Version, Logger: opts.Logger, Live: opts.Live}))
 	} else {
 		mux.HandleFunc("/mcp", func(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, "not_found", "MCP is turned off on this server (WORKLY_MCP=off)")
