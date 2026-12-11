@@ -421,6 +421,9 @@ func (s *Store) ListRuns(ctx context.Context, ws workspace.ID, f store.RunFilter
 		args = append(args, f.State)
 	}
 	if f.Cursor != "" {
+		if strings.ContainsRune(f.Cursor, 0) {
+			return nil, "", store.ErrInvalidCursor
+		}
 		query += ` AND id < ?`
 		args = append(args, f.Cursor)
 	}
@@ -566,7 +569,7 @@ func (s *Store) FireSchedule(ctx context.Context, f store.Fire, now time.Time) (
 					SELECT 1 FROM runs
 					WHERE workspace_id = ? AND schedule = ? AND state IN ('pending', 'running')
 					UNION ALL
-					SELECT 1 FROM workflow_runs w JOIN runs ON runs.id = w.schedule_run_id
+					SELECT 1 FROM workflow_runs w JOIN runs ON runs.workspace_id = w.workspace_id AND runs.id = w.schedule_run_id
 					WHERE w.status = 'running' AND w.workspace_id = ? AND runs.schedule = ?
 					LIMIT 1) a`,
 					f.WorkspaceID, f.Schedule, f.WorkspaceID, f.Schedule).Scan(&active)

@@ -3,6 +3,7 @@ package api
 import (
 	"io"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/worklydev/workly/internal/live"
@@ -17,14 +18,64 @@ const heartbeatInterval = 15 * time.Second
 // disconnects promptly instead of blocking goroutines and server shutdown.
 const eventWriteTimeout = 10 * time.Second
 
+// maxStreamLifetime closes long-lived streams so browsers reconnect and
+// re-authenticate, limiting how long revoked credentials stay subscribed.
+const maxStreamLifetime = 30 * time.Minute
+
+const (
+	maxEventsGlobal = 2048
+	maxEventsPerWS  = 64
+)
+
+type eventLimiter struct {
+	mu    sync.Mutex
+	total int
+	byWS  map[workspace.ID]int
+}
+
+func newEventLimiter() *eventLimiter {
+	return &eventLimiter{byWS: map[workspace.ID]int{}}
+}
+
+func (l *eventLimiter) acquire(ws workspace.ID) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.total >= maxEventsGlobal || l.byWS[ws] >= maxEventsPerWS {
+		return false
+	}
+	l.total++
+	l.byWS[ws]++
+	return true
+}
+
+func (l *eventLimiter) release(ws workspace.ID) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.total--
+	if l.byWS[ws] <= 1 {
+		delete(l.byWS, ws)
+	} else {
+		l.byWS[ws]--
+	}
+}
+
 // serveEvents streams GET /v1/events: a `change` event whenever the
 // workspace's queues, tasks, schedules or runs change, at most a few a
 // second, so the dashboard refreshes instead of polling. Events carry no
 // data; clients refetch what they show. It sits outside the spec because
 // the generated server can't stream.
-func serveEvents(hub *live.Hub) http.HandlerFunc {
+func serveEvents(hub *live.Hub, lim *eventLimiter) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		ws, _ := workspace.FromContext(r.Context())
+		ws, ok := workspace.FromContext(r.Context())
+		if !ok {
+			writeError(w, http.StatusUnauthorized, "unauthorized", "missing or invalid API key")
+			return
+		}
+		if !lim.acquire(ws) {
+			writeError(w, http.StatusTooManyRequests, "too_many_requests", "too many open event streams")
+			return
+		}
+		defer lim.release(ws)
 		changes, cancel := hub.Subscribe(ws)
 		defer cancel()
 
@@ -52,6 +103,8 @@ func serveEvents(hub *live.Hub) http.HandlerFunc {
 		}
 		heartbeat := time.NewTicker(heartbeatInterval)
 		defer heartbeat.Stop()
+		lifetime := time.NewTimer(maxStreamLifetime)
+		defer lifetime.Stop()
 		for {
 			var ok bool
 			select {
@@ -59,6 +112,8 @@ func serveEvents(hub *live.Hub) http.HandlerFunc {
 				return
 			case <-hub.Stopped():
 				// Shutting down; the client reconnects to another replica.
+				return
+			case <-lifetime.C:
 				return
 			case <-changes:
 				ok = send("event: change\ndata: {}\n\n")

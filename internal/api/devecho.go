@@ -26,7 +26,9 @@ func DevEcho(secret []byte, logger *slog.Logger) http.Handler {
 		q := r.URL.Query()
 		body, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
 
+		const maxDevEchoDelayMS = 60_000
 		if ms, err := strconv.Atoi(q.Get("delay_ms")); err == nil && ms > 0 {
+			ms = min(ms, maxDevEchoDelayMS)
 			select {
 			case <-time.After(time.Duration(ms) * time.Millisecond):
 			case <-r.Context().Done():

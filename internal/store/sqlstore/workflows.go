@@ -381,6 +381,9 @@ func (s *Store) ListWorkflowRuns(ctx context.Context, ws workspace.ID, f store.W
 		args = append(args, f.Status)
 	}
 	if f.Cursor != "" {
+		if strings.ContainsRune(f.Cursor, 0) {
+			return nil, "", store.ErrInvalidCursor
+		}
 		query += ` AND id < ?`
 		args = append(args, f.Cursor)
 	}
@@ -977,10 +980,12 @@ func (s *Store) finishGroupsAndSteps(ctx context.Context, tx *sql.Tx, counts gro
 		}
 	}
 
+	countsByGroup := map[string][]workspace.ID{}
 	groupIDSet := map[string]struct{}{}
-	for gid, d := range counts {
+	for k, d := range counts {
 		if *d != (groupDelta{}) {
-			groupIDSet[gid] = struct{}{}
+			groupIDSet[k.id] = struct{}{}
+			countsByGroup[k.id] = append(countsByGroup[k.id], k.ws)
 		}
 	}
 	for gid := range waitByGroup {
@@ -993,16 +998,16 @@ func (s *Store) finishGroupsAndSteps(ctx context.Context, tx *sql.Tx, counts gro
 	lockedWait := map[waitKey]waitTarget{}
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	for _, gid := range groupIDs {
-		var (
-			updated   store.Group
-			hasUpdate bool
-		)
-		if d := counts[gid]; d != nil && *d != (groupDelta{}) {
+		updated := map[workspace.ID]store.Group{}
+		wss := countsByGroup[gid]
+		slices.Sort(wss)
+		for _, ws := range wss {
+			d := counts[groupKey{ws: ws, id: gid}]
 			g, err := scanGroup(s.queryRow(ctx, tx, `UPDATE task_groups SET total = total + ?,
 					succeeded = succeeded + ?, failed = failed + ?, cancelled = cancelled + ?
-				WHERE id = ? AND status IN (?, ?)
+				WHERE workspace_id = ? AND id = ? AND status IN (?, ?)
 				RETURNING `+groupColumns,
-				d.total, d.succeeded, d.failed, d.cancelled, gid, store.GroupOpen, store.GroupRunning))
+				d.total, d.succeeded, d.failed, d.cancelled, ws, gid, store.GroupOpen, store.GroupRunning))
 			if err != nil && !errors.Is(err, sql.ErrNoRows) {
 				return false, err
 			}
@@ -1013,13 +1018,13 @@ func (s *Store) finishGroupsAndSteps(ctx context.Context, tx *sql.Tx, counts gro
 				}
 				callbacks = callbacks || cb
 				groupEvents = append(groupEvents, ge...)
-				updated, hasUpdate = g, true
+				updated[ws] = g
 			}
 		}
 		for _, ws := range waitByGroup[gid] {
 			k := waitKey{ws: ws, groupID: gid}
-			if hasUpdate && updated.WorkspaceID == ws {
-				lockedWait[k] = waitTarget{group: updated}
+			if g, ok := updated[ws]; ok {
+				lockedWait[k] = waitTarget{group: g}
 				continue
 			}
 			wt, err := s.lockWaitGroup(ctx, tx, ws, gid)
@@ -1047,9 +1052,9 @@ func (s *Store) resolveStepEvents(ctx context.Context, tx *sql.Tx, events []step
 	out := make([]stepEvent, 0, len(events))
 	for _, e := range events {
 		if e.runID == "" {
-			err := s.queryRow(ctx, tx, `SELECT run_id, workspace_id FROM workflow_steps WHERE id = ?`, e.stepID).Scan(&e.runID, &e.ws)
+			err := s.queryRow(ctx, tx, `SELECT run_id FROM workflow_steps WHERE workspace_id = ? AND id = ?`, e.ws, e.stepID).Scan(&e.runID)
 			if errors.Is(err, sql.ErrNoRows) {
-				continue // its run was swept
+				continue // its run was swept, or step belongs to another workspace
 			}
 			if err != nil {
 				return nil, err
@@ -1367,10 +1372,10 @@ func (s *Store) groupStepEvents(ctx context.Context, tx *sql.Tx, g store.Group) 
 
 // taskEvents are the events for step tasks that a transaction finished
 // other than by an attempt: cancelled, or deleted with their queue.
-func taskEvents(stepIDs []string, reason string) []stepEvent {
+func taskEvents(ws workspace.ID, stepIDs []string, reason string) []stepEvent {
 	events := make([]stepEvent, len(stepIDs))
 	for i, stepID := range stepIDs {
-		events[i] = stepEvent{stepID: stepID, state: store.TaskCancelled, reason: reason}
+		events[i] = stepEvent{stepID: stepID, ws: ws, state: store.TaskCancelled, reason: reason}
 	}
 	return events
 }

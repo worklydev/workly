@@ -106,7 +106,7 @@ func New(db *sql.DB, opts Options) *Store {
 				FROM updated u
 				JOIN v ON v.workspace_id = u.workspace_id AND v.id = u.id AND v.attempt_count = u.attempt_count
 			)
-			SELECT id, state, group_id, callback_url, workflow_step_id FROM updated`
+			SELECT workspace_id, id, attempt_count, state, group_id, callback_url, workflow_step_id FROM updated`
 	}
 	s.enqueues.store = s
 	return s
@@ -520,7 +520,7 @@ func (s *Store) DeleteQueue(ctx context.Context, ws workspace.ID, name string) e
 				return err
 			}
 			if groupID != "" {
-				counts.remove(groupID, state, 1)
+				counts.remove(ws, groupID, state, 1)
 			}
 			if stepID != "" && !state.Finished() {
 				steps = append(steps, stepID)
@@ -536,7 +536,7 @@ func (s *Store) DeleteQueue(ctx context.Context, ws workspace.ID, name string) e
 		if _, err := s.exec(ctx, tx, `DELETE FROM queues WHERE workspace_id = ? AND name = ?`, ws, name); err != nil {
 			return err
 		}
-		if callbacks, err = s.finishGroupsAndSteps(ctx, tx, counts, taskEvents(steps, fmt.Sprintf("its queue %q was deleted", name))); err != nil {
+		if callbacks, err = s.finishGroupsAndSteps(ctx, tx, counts, taskEvents(ws, steps, fmt.Sprintf("its queue %q was deleted", name))); err != nil {
 			return err
 		}
 		return nil
@@ -842,7 +842,7 @@ func (s *Store) CancelPendingTasks(ctx context.Context, ws workspace.ID, queue s
 		n = u.n
 		counts := groupCounts{}
 		for groupID, k := range u.groups {
-			counts.move(groupID, store.TaskPending, store.TaskCancelled, k)
+			counts.move(ws, groupID, store.TaskPending, store.TaskCancelled, k)
 		}
 		cbGroups, groupEvents, err := s.applyGroupCountsOnly(ctx, tx, counts)
 		if err != nil {
@@ -856,7 +856,7 @@ func (s *Store) CancelPendingTasks(ctx context.Context, ws workspace.ID, queue s
 		// Lock the workflow runs of any pending step tasks in sorted run_id
 		// order before cancelling those step tasks, matching stopRun's order.
 		rows, err := s.query(ctx, tx, `SELECT t.id, s.run_id FROM tasks t
-			JOIN workflow_steps s ON s.id = t.workflow_step_id
+			JOIN workflow_steps s ON s.workspace_id = t.workspace_id AND s.id = t.workflow_step_id
 			WHERE t.workspace_id = ? AND t.queue = ? AND t.state = 'pending'`, ws, queue)
 		if err != nil {
 			return err
@@ -908,7 +908,7 @@ func (s *Store) CancelPendingTasks(ctx context.Context, ws workspace.ID, queue s
 			stepIDs = append(stepIDs, su.steps...)
 		}
 
-		allEvents := append(groupEvents, taskEvents(stepIDs, "its task was cancelled")...)
+		allEvents := append(groupEvents, taskEvents(ws, stepIDs, "its task was cancelled")...)
 		en, err := s.advanceSteps(ctx, tx, allEvents)
 		callbacks = cbGroups || cbTasks || en
 		return err
@@ -1509,7 +1509,7 @@ func (s *Store) CancelTask(ctx context.Context, ws workspace.ID, id string) (sto
 		// run before updating the task so this matches stopRun's lock order.
 		var runID string
 		if err := s.queryRow(ctx, tx, `SELECT s.run_id FROM tasks t
-			JOIN workflow_steps s ON s.id = t.workflow_step_id
+			JOIN workflow_steps s ON s.workspace_id = t.workspace_id AND s.id = t.workflow_step_id
 			WHERE t.workspace_id = ? AND t.id = ?`, ws, id).Scan(&runID); err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
@@ -1529,13 +1529,13 @@ func (s *Store) CancelTask(ctx context.Context, ws workspace.ID, id string) (sto
 		counts := groupCounts{}
 		for groupID := range u.groups {
 			// Pending and running count alike.
-			counts.move(groupID, store.TaskPending, store.TaskCancelled, 1)
+			counts.move(ws, groupID, store.TaskPending, store.TaskCancelled, 1)
 		}
 		cb, err := s.taskCallbacks(ctx, tx, u.callbacks)
 		if err != nil {
 			return err
 		}
-		en, err := s.finishGroupsAndSteps(ctx, tx, counts, taskEvents(u.steps, "its task was cancelled"))
+		en, err := s.finishGroupsAndSteps(ctx, tx, counts, taskEvents(ws, u.steps, "its task was cancelled"))
 		if err != nil {
 			return err
 		}
@@ -1596,7 +1596,7 @@ func (s *Store) RetryTask(ctx context.Context, ws workspace.ID, id string) (stor
 			return store.ErrInvalidState
 		}
 		counts := groupCounts{}
-		counts.move(groupID.String, from, store.TaskPending, 1)
+		counts.move(ws, groupID.String, from, store.TaskPending, 1)
 		_, err = s.applyGroupCounts(ctx, tx, counts)
 		return err
 	})
@@ -1640,7 +1640,7 @@ func (s *Store) RetryFailedTasks(ctx context.Context, ws workspace.ID, queue, la
 		n = u.n
 		counts := groupCounts{}
 		for groupID, k := range u.groups {
-			counts.move(groupID, store.TaskFailed, store.TaskPending, k)
+			counts.move(ws, groupID, store.TaskFailed, store.TaskPending, k)
 		}
 		_, err = s.applyGroupCounts(ctx, tx, counts)
 		return err
@@ -1833,12 +1833,18 @@ func (s *Store) FinishAttempts(ctx context.Context, rs []store.FinishedAttempt) 
 	updateCols := s.values("text", "text", "int", "text", "ts", "int", "text", "text", "ts", "ts", "int")
 	insertCols := s.values("text", "text", "text", "int", "ts", "ts", "int", "text", "text", "text", "json")
 
+	type attemptKey struct {
+		ws  workspace.ID
+		id  string
+		num int
+	}
+
 	out := make([]store.FinishOutcome, len(rs))
 	var callbacks bool
 	err := s.inTx(ctx, func(tx *sql.Tx) error {
 		counts := groupCounts{}
 		var withCallback []string
-		stepTasks := map[string]string{} // task ID → step ID
+		stepTasks := map[attemptKey]string{} // (workspace, task ID, attempt) → step ID
 		for lo := 0; lo < len(rows); lo += finishChunk {
 			chunk := rows[lo:min(lo+finishChunk, len(rows))]
 			var args []any
@@ -1857,29 +1863,33 @@ func (s *Store) FinishAttempts(ctx context.Context, rs []store.FinishedAttempt) 
 				FROM (VALUES `+repeatRows(updateCols, len(chunk))+`) AS v
 				WHERE tasks.workspace_id = v.column1 AND tasks.id = v.column2
 					AND tasks.lease_expires_at IS NOT NULL AND tasks.attempt_count = v.column3
-				RETURNING tasks.id, tasks.state, COALESCE(tasks.group_id, ''), COALESCE(tasks.callback_url, ''),
+				RETURNING tasks.workspace_id, tasks.id, tasks.attempt_count, tasks.state,
+					COALESCE(tasks.group_id, ''), COALESCE(tasks.callback_url, ''),
 					COALESCE(tasks.workflow_step_id, '')`, args...)
 			if err != nil {
 				return err
 			}
-			states := map[string]store.TaskState{}
+			states := map[attemptKey]store.TaskState{}
 			for res.Next() {
+				var ws workspace.ID
 				var taskID, groupID, cbURL, stepID string
+				var num int
 				var state store.TaskState
-				if err := res.Scan(&taskID, &state, &groupID, &cbURL, &stepID); err != nil {
+				if err := res.Scan(&ws, &taskID, &num, &state, &groupID, &cbURL, &stepID); err != nil {
 					res.Close()
 					return err
 				}
-				states[taskID] = state
+				k := attemptKey{ws: ws, id: taskID, num: num}
+				states[k] = state
 				// The task was running; cancelled means it was cancelled
 				// mid-attempt and already counted (and called back) as such.
 				if state != store.TaskCancelled {
-					counts.move(groupID, store.TaskRunning, state, 1)
+					counts.move(ws, groupID, store.TaskRunning, state, 1)
 					if cbURL != "" && state.Finished() {
 						withCallback = append(withCallback, taskID)
 					}
 					if stepID != "" && state.Finished() {
-						stepTasks[taskID] = stepID
+						stepTasks[k] = stepID
 					}
 				}
 			}
@@ -1894,7 +1904,8 @@ func (s *Store) FinishAttempts(ctx context.Context, rs []store.FinishedAttempt) 
 			n := 0
 			for i, r := range chunk {
 				o := &out[lo+i]
-				state, ok := states[rs[lo+i].TaskID]
+				req := rs[lo+i]
+				state, ok := states[attemptKey{ws: req.Workspace, id: req.TaskID, num: req.Number}]
 				if !ok {
 					o.Err = store.ErrLeaseLost
 					continue
@@ -1926,11 +1937,11 @@ func (s *Store) FinishAttempts(ctx context.Context, rs []store.FinishedAttempt) 
 		}
 		var events []stepEvent
 		for i, r := range rs {
-			stepID, ok := stepTasks[r.TaskID]
+			stepID, ok := stepTasks[attemptKey{ws: r.Workspace, id: r.TaskID, num: r.Number}]
 			if !ok || out[i].Err != nil {
 				continue
 			}
-			e := stepEvent{stepID: stepID, state: out[i].State, reason: r.Error}
+			e := stepEvent{stepID: stepID, ws: r.Workspace, state: out[i].State, reason: r.Error}
 			if e.state == store.TaskSucceeded {
 				e.waitFor = headerValue(r.ResponseHeaders, store.WaitForHeader)
 			} else if e.reason == "" {
@@ -2002,12 +2013,18 @@ func (s *Store) finishAttemptsPG(ctx context.Context, rs []store.FinishedAttempt
 		uRespHeaders[i] = respHeaders
 	}
 
+	type attemptKey struct {
+		ws  workspace.ID
+		id  string
+		num int
+	}
+
 	out := make([]store.FinishOutcome, len(rs))
 	var callbacks bool
 	err := s.inTx(ctx, func(tx *sql.Tx) error {
 		counts := groupCounts{}
 		var withCallback []string
-		stepTasks := map[string]string{}
+		stepTasks := map[attemptKey]string{}
 
 		res, err := tx.QueryContext(ctx, s.finishPGQuery,
 			uWS, uID, uNum, uNext, uRunAt, uStatus, uOutcome, uErr, uUpdated, uFinished, uDuration,
@@ -2015,22 +2032,25 @@ func (s *Store) finishAttemptsPG(ctx context.Context, rs []store.FinishedAttempt
 		if err != nil {
 			return err
 		}
-		states := make(map[string]store.TaskState, n)
+		states := make(map[attemptKey]store.TaskState, n)
 		for res.Next() {
+			var ws workspace.ID
 			var taskID, groupID, cbURL, stepID string
+			var num int
 			var state store.TaskState
-			if err := res.Scan(&taskID, &state, &groupID, &cbURL, &stepID); err != nil {
+			if err := res.Scan(&ws, &taskID, &num, &state, &groupID, &cbURL, &stepID); err != nil {
 				res.Close()
 				return err
 			}
-			states[taskID] = state
+			k := attemptKey{ws: ws, id: taskID, num: num}
+			states[k] = state
 			if state != store.TaskCancelled {
-				counts.move(groupID, store.TaskRunning, state, 1)
+				counts.move(ws, groupID, store.TaskRunning, state, 1)
 				if cbURL != "" && state.Finished() {
 					withCallback = append(withCallback, taskID)
 				}
 				if stepID != "" && state.Finished() {
-					stepTasks[taskID] = stepID
+					stepTasks[k] = stepID
 				}
 			}
 		}
@@ -2042,7 +2062,7 @@ func (s *Store) finishAttemptsPG(ctx context.Context, rs []store.FinishedAttempt
 		}
 
 		for i, r := range rs {
-			state, ok := states[r.TaskID]
+			state, ok := states[attemptKey{ws: r.Workspace, id: r.TaskID, num: r.Number}]
 			if !ok {
 				out[i].Err = store.ErrLeaseLost
 				continue
@@ -2056,11 +2076,11 @@ func (s *Store) finishAttemptsPG(ctx context.Context, rs []store.FinishedAttempt
 		}
 		var events []stepEvent
 		for i, r := range rs {
-			stepID, ok := stepTasks[r.TaskID]
+			stepID, ok := stepTasks[attemptKey{ws: r.Workspace, id: r.TaskID, num: r.Number}]
 			if !ok || out[i].Err != nil {
 				continue
 			}
-			e := stepEvent{stepID: stepID, state: out[i].State, reason: r.Error}
+			e := stepEvent{stepID: stepID, ws: r.Workspace, state: out[i].State, reason: r.Error}
 			if e.state == store.TaskSucceeded {
 				e.waitFor = headerValue(r.ResponseHeaders, store.WaitForHeader)
 			} else if e.reason == "" {

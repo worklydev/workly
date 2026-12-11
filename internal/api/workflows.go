@@ -32,7 +32,11 @@ func workflowConfig(in WorkflowConfig, maxBody int64) (store.WorkflowConfig, err
 		if *in.MaxDurationSeconds < 1 {
 			return cfg, invalid("max_duration_seconds must be at least 1")
 		}
-		cfg.MaxDuration = duration(*in.MaxDurationSeconds)
+		d, ok := parseDuration(*in.MaxDurationSeconds)
+		if !ok {
+			return cfg, invalid("max_duration_seconds is out of range")
+		}
+		cfg.MaxDuration = d
 	}
 	switch {
 	case len(in.Steps) == 0:
@@ -112,8 +116,8 @@ func workflowStep(in WorkflowStepConfig, maxBody int64) (store.WorkflowStepConfi
 		sc.MaxAttempts = in.MaxAttempts
 	}
 	if in.TimeoutSeconds != nil {
-		d := duration(*in.TimeoutSeconds)
-		if d < minTimeout || d > maxTimeout {
+		d, ok := parseDuration(*in.TimeoutSeconds)
+		if !ok || d < minTimeout || d > maxTimeout {
 			return sc, invalid("timeout_seconds must be between %d and %d", int(minTimeout.Seconds()), int(maxTimeout.Seconds()))
 		}
 		sc.Timeout = &d
@@ -453,6 +457,9 @@ func (h Handlers) ListWorkflowRuns(ctx context.Context, req ListWorkflowRunsRequ
 		}
 	}
 	runs, cursor, err := h.Store.ListWorkflowRuns(ctx, workspaceID(ctx), f)
+	if errors.Is(err, store.ErrInvalidCursor) {
+		return nil, invalid("cursor is not valid")
+	}
 	if err != nil {
 		return nil, err
 	}

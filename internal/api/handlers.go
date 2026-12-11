@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"log/slog"
 	"time"
 
 	"github.com/worklydev/workly/internal/alert"
@@ -14,6 +15,7 @@ import (
 // Handlers implements StrictServerInterface, generated from api/openapi.yaml.
 type Handlers struct {
 	Store            store.Store
+	Logger           *slog.Logger
 	AutoCreateQueues bool
 	MaxPayloadBytes  int64
 	Metrics          *metrics.Workly
@@ -67,11 +69,17 @@ func (h Handlers) GetReadyz(ctx context.Context, _ GetReadyzRequestObject) (GetR
 	defer cancel()
 
 	if err := h.Store.Ping(ctx); err != nil {
-		return GetReadyz503JSONResponse(newError("database_unavailable", err.Error())), nil
+		if h.Logger != nil {
+			h.Logger.ErrorContext(ctx, "readyz database ping failed", "err", err)
+		}
+		return GetReadyz503JSONResponse(newError("database_unavailable", "database is unavailable")), nil
 	}
 	pending, err := h.Store.MigrationsPending(ctx)
 	if err != nil {
-		return GetReadyz503JSONResponse(newError("migrations_unknown", err.Error())), nil
+		if h.Logger != nil {
+			h.Logger.ErrorContext(ctx, "readyz migration check failed", "err", err)
+		}
+		return GetReadyz503JSONResponse(newError("migrations_unknown", "could not check database migrations")), nil
 	}
 	if pending {
 		return GetReadyz503JSONResponse(newError("migrations_pending", "database migrations have not been applied; run `workly migrate`")), nil

@@ -125,7 +125,8 @@ func OpenStore(ctx context.Context, databaseURL string) (Store, error) {
 	case databaseURL == "":
 		return nil, errors.New("no database URL configured (set WORKLY_DATABASE_URL)")
 	default:
-		return nil, fmt.Errorf("unsupported database URL %q: use postgres:// or sqlite://", databaseURL)
+		scheme, _, _ := strings.Cut(databaseURL, ":")
+		return nil, fmt.Errorf("unsupported database URL scheme %q: use postgres:// or sqlite://", scheme)
 	}
 }
 
@@ -238,8 +239,11 @@ type Options struct {
 	// wrapping build's own routes in front of Workly's.
 	WrapHandler func(http.Handler) http.Handler
 	// DisableMetrics doesn't serve /metrics on the API listener, e.g. to
-	// serve MetricsHandler on an internal port instead. With WORKLY_API_KEY
-	// set, /metrics requires it like /v1.
+	// serve MetricsHandler on an internal port instead. With a static
+	// single-workspace resolver and WORKLY_API_KEY set, /metrics requires
+	// it like /v1. With a custom multi-tenant WorkspaceResolver, /metrics is
+	// never served on the API listener so tenant credentials cannot scrape
+	// cross-workspace metrics; use MetricsAddr or MetricsHandler instead.
 	DisableMetrics bool
 	// MetricsAddr, if set, serves /metrics on this address (e.g. ":9090")
 	// without authentication, and not on Addr. Keep the port internal to
@@ -296,7 +300,8 @@ func New(opts Options) (*Server, error) {
 
 	m := metrics.New()
 	hub := live.New(opts.Store, opts.Logger)
-	alerts := alert.NewSender(opts.Mailer, alert.Links(opts.PublicURL))
+	alerts := alert.NewSender(opts.Mailer, alert.Links(opts.PublicURL), opts.DeliveryDialControl)
+	_, staticResolver := opts.WorkspaceResolver.(workspace.Static)
 	apiOpts := api.Options{
 		Store:              opts.Store,
 		Resolver:           opts.WorkspaceResolver,
@@ -305,7 +310,7 @@ func New(opts Options) (*Server, error) {
 		AutoCreateQueues:   !opts.DisableQueueAutoCreate,
 		MaxPayloadBytes:    opts.MaxPayloadBytes,
 		Metrics:            m,
-		ServeMetrics:       !opts.DisableMetrics && opts.MetricsAddr == "",
+		ServeMetrics:       !opts.DisableMetrics && opts.MetricsAddr == "" && staticResolver,
 		Retention:          opts.Retention,
 		WorkspaceRetention: opts.WorkspaceRetention,
 		Admission:          opts.Admission,

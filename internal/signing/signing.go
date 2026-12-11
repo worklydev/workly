@@ -86,17 +86,20 @@ func macInto(dst *[sha256.Size]byte, secret []byte, timestamp int64, body []byte
 // Verify checks the signature and timestamp headers against body. A
 // tolerance of zero skips the timestamp age check.
 func Verify(secret []byte, signature, timestamp string, body []byte, tolerance time.Duration, now time.Time) error {
+	if len(secret) == 0 {
+		return ErrInvalidSignature
+	}
 	ts, err := strconv.ParseInt(timestamp, 10, 64)
 	if err != nil || signature == "" {
 		return ErrMalformed
 	}
-	if tolerance > 0 && now.Sub(time.Unix(ts, 0)).Abs() > tolerance {
+	if tolerance < 0 || (tolerance > 0 && now.Sub(time.Unix(ts, 0)).Abs() > tolerance) {
 		return ErrExpired
 	}
 	want := mac(secret, ts, body)
 	for _, part := range strings.Split(signature, ",") {
 		hexSig, ok := strings.CutPrefix(strings.TrimSpace(part), "v1=")
-		if !ok {
+		if !ok || len(hexSig) != sha256.Size*2 {
 			continue
 		}
 		if got, err := hex.DecodeString(hexSig); err == nil && hmac.Equal(got, want) {

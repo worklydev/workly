@@ -41,6 +41,9 @@ def test_secret_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("WORKLY_SIGNING_SECRET")
     with pytest.raises(ValueError):
         verify_signature(b"hello", sign(b"hello", "secret"))
+    for empty in ("", b""):
+        with pytest.raises(ValueError):
+            verify_signature(b"hello", sign(b"hello", empty), empty)
 
 
 def test_tolerance() -> None:
@@ -49,6 +52,14 @@ def test_tolerance() -> None:
         verify_signature(b"hello", old, "secret")
     verify_signature(b"hello", old, "secret", tolerance=600)
     verify_signature(b"hello", old, "secret", tolerance=None)
+    with pytest.raises(ValueError, match="tolerance"):
+        verify_signature(b"hello", old, "secret", tolerance=-1)
+    with pytest.raises(ValueError, match="tolerance"):
+        verify_signature(b"hello", old, "secret", tolerance=float("nan"))
+    # Huge timestamp must raise SignatureVerificationError, not OverflowError.
+    huge = {"Workly-Timestamp": "9" * 400, "Workly-Signature": "v1=" + "00" * 32}
+    with pytest.raises(SignatureVerificationError, match="tolerance"):
+        verify_signature(b"hello", huge, "secret")
 
 
 @pytest.mark.parametrize(

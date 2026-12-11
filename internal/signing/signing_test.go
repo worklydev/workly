@@ -48,6 +48,7 @@ func TestVerify(t *testing.T) {
 	}{
 		{"valid", secret, sig, ts, "hello", now, nil},
 		{"rotation list", secret, "v1=00ff, " + sig, ts, "hello", now, nil},
+		{"empty secret", nil, Sign(nil, now.Unix(), body), ts, "hello", now, ErrInvalidSignature},
 		{"wrong secret", []byte("other"), sig, ts, "hello", now, ErrInvalidSignature},
 		{"tampered body", secret, sig, ts, "hellO", now, ErrInvalidSignature},
 		{"tampered timestamp", secret, sig, "1790000001", "hello", now, ErrInvalidSignature},

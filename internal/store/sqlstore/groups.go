@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/worklydev/workly/internal/id"
@@ -102,6 +103,9 @@ func (s *Store) ListGroups(ctx context.Context, ws workspace.ID, f store.GroupFi
 		args = append(args, f.Name)
 	}
 	if f.Cursor != "" {
+		if strings.ContainsRune(f.Cursor, 0) {
+			return nil, "", store.ErrInvalidCursor
+		}
 		query += ` AND id < ?`
 		args = append(args, f.Cursor)
 	}
@@ -187,7 +191,7 @@ func (s *Store) completeGroupRow(ctx context.Context, tx *sql.Tx, g *store.Group
 		status = store.GroupSucceeded
 	}
 	res, err := s.exec(ctx, tx, `UPDATE task_groups SET status = ?, finished_at = ?
-		WHERE id = ? AND status = ?`, status, s.ts(now), g.ID, store.GroupRunning)
+		WHERE workspace_id = ? AND id = ? AND status = ?`, status, s.ts(now), g.WorkspaceID, g.ID, store.GroupRunning)
 	if err != nil {
 		return false, nil, err
 	}
@@ -206,7 +210,7 @@ func (s *Store) completeGroupRow(ctx context.Context, tx *sql.Tx, g *store.Group
 		return false, nil, err
 	}
 	g.CallbackTaskID = cbID
-	_, err = s.exec(ctx, tx, `UPDATE task_groups SET callback_task_id = ? WHERE id = ?`, cbID, g.ID)
+	_, err = s.exec(ctx, tx, `UPDATE task_groups SET callback_task_id = ? WHERE workspace_id = ? AND id = ?`, cbID, g.WorkspaceID, g.ID)
 	return err == nil, events, err
 }
 
@@ -245,8 +249,14 @@ func (s *Store) joinGroups(ctx context.Context, tx querier, ws workspace.ID, add
 	return nil
 }
 
-// groupCounts are changes to groups' task counts, by group ID.
-type groupCounts map[string]*groupDelta
+// groupKey identifies a group within its workspace.
+type groupKey struct {
+	ws workspace.ID
+	id string
+}
+
+// groupCounts are changes to groups' task counts, by (workspace, group ID).
+type groupCounts map[groupKey]*groupDelta
 
 type groupDelta struct{ total, succeeded, failed, cancelled int }
 
@@ -262,19 +272,20 @@ func (d *groupDelta) of(state store.TaskState) *int {
 	return nil // pending and running tasks are counted only in total
 }
 
-func (c groupCounts) delta(groupID string) *groupDelta {
-	if c[groupID] == nil {
-		c[groupID] = &groupDelta{}
+func (c groupCounts) delta(ws workspace.ID, groupID string) *groupDelta {
+	k := groupKey{ws: ws, id: groupID}
+	if c[k] == nil {
+		c[k] = &groupDelta{}
 	}
-	return c[groupID]
+	return c[k]
 }
 
 // move records n tasks of the group going from one state to another.
-func (c groupCounts) move(groupID string, from, to store.TaskState, n int) {
+func (c groupCounts) move(ws workspace.ID, groupID string, from, to store.TaskState, n int) {
 	if groupID == "" || from == to {
 		return
 	}
-	d := c.delta(groupID)
+	d := c.delta(ws, groupID)
 	if p := d.of(from); p != nil {
 		*p -= n
 	}
@@ -284,12 +295,26 @@ func (c groupCounts) move(groupID string, from, to store.TaskState, n int) {
 }
 
 // remove records n tasks in the given state leaving the group.
-func (c groupCounts) remove(groupID string, state store.TaskState, n int) {
-	d := c.delta(groupID)
+func (c groupCounts) remove(ws workspace.ID, groupID string, state store.TaskState, n int) {
+	d := c.delta(ws, groupID)
 	d.total -= n
 	if p := d.of(state); p != nil {
 		*p -= n
 	}
+}
+
+func sortedGroupKeys(c groupCounts) []groupKey {
+	keys := make([]groupKey, 0, len(c))
+	for k := range c {
+		keys = append(keys, k)
+	}
+	slices.SortFunc(keys, func(a, b groupKey) int {
+		if a.id != b.id {
+			return strings.Compare(a.id, b.id)
+		}
+		return strings.Compare(string(a.ws), string(b.ws))
+	})
+	return keys
 }
 
 // applyGroupCounts updates the counts of the groups still open or running,
@@ -307,16 +332,16 @@ func (s *Store) applyGroupCountsOnly(ctx context.Context, tx *sql.Tx, c groupCou
 	var events []stepEvent
 	// Stored to the millisecond, so the group returned matches the stored one.
 	now := time.Now().UTC().Truncate(time.Millisecond)
-	for _, groupID := range sortedKeys(c) {
-		d := c[groupID]
+	for _, k := range sortedGroupKeys(c) {
+		d := c[k]
 		if *d == (groupDelta{}) {
 			continue
 		}
 		g, err := scanGroup(s.queryRow(ctx, tx, `UPDATE task_groups SET total = total + ?,
 				succeeded = succeeded + ?, failed = failed + ?, cancelled = cancelled + ?
-			WHERE id = ? AND status IN (?, ?)
+			WHERE workspace_id = ? AND id = ? AND status IN (?, ?)
 			RETURNING `+groupColumns,
-			d.total, d.succeeded, d.failed, d.cancelled, groupID, store.GroupOpen, store.GroupRunning))
+			d.total, d.succeeded, d.failed, d.cancelled, k.ws, k.id, store.GroupOpen, store.GroupRunning))
 		if errors.Is(err, sql.ErrNoRows) {
 			continue // completed (counts are frozen) or deleted
 		}

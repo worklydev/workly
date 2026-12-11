@@ -96,3 +96,25 @@ func TestMetricsAddr(t *testing.T) {
 		t.Fatalf("API port /metrics = %d, still serves metrics", status)
 	}
 }
+
+type customResolver struct{}
+
+func (customResolver) Resolve(*http.Request) (server.WorkspaceID, error) {
+	return server.DefaultWorkspace, nil
+}
+
+func TestMetricsDisabledForMultiTenantResolver(t *testing.T) {
+	srv := newServer(t, server.Options{
+		DisableDispatcher: true,
+		WorkspaceResolver: customResolver{},
+	})
+	if res := do(t, srv.Handler(), "GET", "/metrics", ""); res.status != 404 || strings.Contains(res.body, "workly_") {
+		t.Fatalf("GET /metrics with custom resolver = %d %s", res.status, res.body)
+	}
+	// Operators still expose metrics internally via MetricsHandler.
+	rec := httptest.NewRecorder()
+	srv.MetricsHandler().ServeHTTP(rec, httptest.NewRequest("GET", "/metrics", nil))
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "workly_tasks_enqueued_total") {
+		t.Fatalf("MetricsHandler = %d\n%s", rec.Code, rec.Body.String())
+	}
+}

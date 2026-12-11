@@ -55,21 +55,39 @@ export async function verifySignature(
     throw new SignatureVerificationError('missing or malformed signature headers');
   }
   const ts = Number(timestamp);
+  if (!Number.isSafeInteger(ts)) {
+    throw new SignatureVerificationError('missing or malformed signature headers');
+  }
 
   const tolerance = options.toleranceSeconds ?? DEFAULT_TOLERANCE_SECONDS;
+  if (Number.isNaN(tolerance) || tolerance < 0) {
+    throw new Error('toleranceSeconds must not be negative');
+  }
   if (tolerance > 0 && Math.abs(Date.now() / 1000 - ts) > tolerance) {
     throw new SignatureVerificationError('timestamp outside tolerance');
   }
 
+  // Compute the expected MAC once so a header with many entries cannot
+  // amplify body hashing into a CPU DoS.
   const key = await hmacKey(secret);
-  const data = signedBytes(ts, body);
+  const want = new Uint8Array(await crypto.subtle.sign('HMAC', key, signedBytes(ts, body)));
   for (const part of signature.split(',')) {
-    const [scheme, value] = part.trim().split('=', 2);
-    const mac = scheme === 'v1' && value !== undefined ? fromHex(value) : undefined;
-    // crypto.subtle.verify compares in constant time.
-    if (mac && (await crypto.subtle.verify('HMAC', key, mac, data))) return;
+    const trimmed = part.trim();
+    const eq = trimmed.indexOf('=');
+    if (eq === -1 || trimmed.slice(0, eq) !== 'v1') continue;
+    const value = trimmed.slice(eq + 1);
+    if (value.length !== want.length * 2) continue;
+    const mac = fromHex(value);
+    if (mac && constantTimeEqual(mac, want)) return;
   }
   throw new SignatureVerificationError('signature does not match');
+}
+
+function constantTimeEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a[i]! ^ b[i]!;
+  return diff === 0;
 }
 
 const encoder = new TextEncoder();

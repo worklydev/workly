@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"strings"
 	"time"
@@ -79,16 +80,28 @@ func scheduleConfig(in ScheduleConfig, maxBody int64) (store.ScheduleConfig, cro
 	}
 
 	if in.TimeoutSeconds != nil {
-		cfg.Timeout = duration(*in.TimeoutSeconds)
+		d, ok := parseDuration(*in.TimeoutSeconds)
+		if !ok {
+			return cfg, c, nil, invalid("timeout_seconds must be between %d and %d", int(minTimeout.Seconds()), int(maxTimeout.Seconds()))
+		}
+		cfg.Timeout = d
 	}
 	if in.MaxAttempts != nil {
 		cfg.MaxAttempts = *in.MaxAttempts
 	}
 	if in.MinBackoffSeconds != nil {
-		cfg.MinBackoff = duration(*in.MinBackoffSeconds)
+		d, ok := parseDuration(*in.MinBackoffSeconds)
+		if !ok {
+			return cfg, c, nil, invalid("min_backoff_seconds is out of range")
+		}
+		cfg.MinBackoff = d
 	}
 	if in.MaxBackoffSeconds != nil {
-		cfg.MaxBackoff = duration(*in.MaxBackoffSeconds)
+		d, ok := parseDuration(*in.MaxBackoffSeconds)
+		if !ok {
+			return cfg, c, nil, invalid("max_backoff_seconds is out of range")
+		}
+		cfg.MaxBackoff = d
 	}
 	if in.BackoffMultiplier != nil {
 		cfg.BackoffMultiplier = *in.BackoffMultiplier
@@ -115,7 +128,7 @@ func scheduleConfig(in ScheduleConfig, maxBody int64) (store.ScheduleConfig, cro
 		return cfg, c, nil, invalid("min_backoff_seconds must not be negative")
 	case cfg.MaxBackoff < cfg.MinBackoff:
 		return cfg, c, nil, invalid("max_backoff_seconds must be at least min_backoff_seconds")
-	case cfg.BackoffMultiplier < 1:
+	case cfg.BackoffMultiplier < 1 || math.IsNaN(cfg.BackoffMultiplier) || math.IsInf(cfg.BackoffMultiplier, 0):
 		return cfg, c, nil, invalid("backoff_multiplier must be at least 1")
 	case cfg.Overlap != store.OverlapSkip && cfg.Overlap != store.OverlapAllow:
 		return cfg, c, nil, invalid("overlap must be skip or allow")
@@ -366,7 +379,28 @@ func (h Handlers) ResumeSchedule(ctx context.Context, req ResumeScheduleRequestO
 }
 
 func (h Handlers) TriggerSchedule(ctx context.Context, req TriggerScheduleRequestObject) (TriggerScheduleResponseObject, error) {
-	r, err := h.Store.TriggerSchedule(ctx, workspaceID(ctx), req.Schedule, time.Now())
+	ws := workspaceID(ctx)
+	if h.Admission != nil {
+		sc, err := h.Store.GetSchedule(ctx, ws, req.Schedule)
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, scheduleNotFound(req.Schedule)
+		}
+		if err != nil {
+			return nil, err
+		}
+		count := 1
+		if sc.Workflow != "" {
+			if w, err := h.Store.GetWorkflow(ctx, ws, sc.Workflow); err == nil && len(w.Steps) > 0 {
+				count = len(w.Steps)
+			} else if err != nil && !errors.Is(err, store.ErrNotFound) {
+				return nil, err
+			}
+		}
+		if err := h.Admission.AdmitTasks(ctx, ws, count); err != nil {
+			return nil, err
+		}
+	}
+	r, err := h.Store.TriggerSchedule(ctx, ws, req.Schedule, time.Now())
 	if errors.Is(err, store.ErrNotFound) {
 		return nil, scheduleNotFound(req.Schedule)
 	}
@@ -407,6 +441,9 @@ func (h Handlers) ListRuns(ctx context.Context, req ListRunsRequestObject) (List
 		}
 	}
 	runs, cursor, err := h.Store.ListRuns(ctx, ws, f)
+	if errors.Is(err, store.ErrInvalidCursor) {
+		return nil, invalid("cursor is not valid")
+	}
 	if err != nil {
 		return nil, err
 	}

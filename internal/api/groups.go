@@ -51,6 +51,9 @@ func (h Handlers) ListGroups(ctx context.Context, req ListGroupsRequestObject) (
 		}
 	}
 	groups, cursor, err := h.Store.ListGroups(ctx, workspaceID(ctx), f)
+	if errors.Is(err, store.ErrInvalidCursor) {
+		return nil, invalid("cursor is not valid")
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -73,7 +76,22 @@ func (h Handlers) GetGroup(ctx context.Context, req GetGroupRequestObject) (GetG
 }
 
 func (h Handlers) CloseGroup(ctx context.Context, req CloseGroupRequestObject) (CloseGroupResponseObject, error) {
-	g, err := h.Store.CloseGroup(ctx, workspaceID(ctx), req.Id)
+	ws := workspaceID(ctx)
+	if h.Admission != nil {
+		g, err := h.Store.GetGroup(ctx, ws, req.Id)
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, groupNotFound(req.Id)
+		}
+		if err != nil {
+			return nil, err
+		}
+		if g.Status == store.GroupOpen && g.Total == 0 && g.OnComplete != nil {
+			if err := h.Admission.AdmitTasks(ctx, ws, 1); err != nil {
+				return nil, err
+			}
+		}
+	}
+	g, err := h.Store.CloseGroup(ctx, ws, req.Id)
 	if errors.Is(err, store.ErrNotFound) {
 		return nil, groupNotFound(req.Id)
 	}

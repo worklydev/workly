@@ -324,8 +324,13 @@ func run(ctx context.Context, cfg config.Config, dev bool, onReady func(net.Addr
 	if publicURL == "" && dev {
 		publicURL = fmt.Sprintf("http://localhost:%d", cfg.Port)
 	}
+	addr := fmt.Sprintf(":%d", cfg.Port)
+	if dev {
+		// Dev runs without auth; bind loopback only so LAN peers cannot reach it.
+		addr = fmt.Sprintf("127.0.0.1:%d", cfg.Port)
+	}
 	srv, err := server.New(server.Options{
-		Addr:              fmt.Sprintf(":%d", cfg.Port),
+		Addr:              addr,
 		MetricsAddr:       metricsAddr,
 		ShutdownTimeout:   cfg.ShutdownTimeout,
 		Store:             st,

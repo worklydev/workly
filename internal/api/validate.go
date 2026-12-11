@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"math"
 	"net/url"
 	"regexp"
 	"slices"
@@ -52,16 +53,28 @@ func queueConfig(in QueueConfig) (store.QueueConfig, error) {
 		cfg.MaxAttempts = *in.MaxAttempts
 	}
 	if in.MinBackoffSeconds != nil {
-		cfg.MinBackoff = duration(*in.MinBackoffSeconds)
+		d, ok := parseDuration(*in.MinBackoffSeconds)
+		if !ok {
+			return cfg, invalid("min_backoff_seconds is out of range")
+		}
+		cfg.MinBackoff = d
 	}
 	if in.MaxBackoffSeconds != nil {
-		cfg.MaxBackoff = duration(*in.MaxBackoffSeconds)
+		d, ok := parseDuration(*in.MaxBackoffSeconds)
+		if !ok {
+			return cfg, invalid("max_backoff_seconds is out of range")
+		}
+		cfg.MaxBackoff = d
 	}
 	if in.BackoffMultiplier != nil {
 		cfg.BackoffMultiplier = *in.BackoffMultiplier
 	}
 	if in.TimeoutSeconds != nil {
-		cfg.Timeout = duration(*in.TimeoutSeconds)
+		d, ok := parseDuration(*in.TimeoutSeconds)
+		if !ok {
+			return cfg, invalid("timeout_seconds must be between %d and %d", int(minTimeout.Seconds()), int(maxTimeout.Seconds()))
+		}
+		cfg.Timeout = d
 	}
 	if in.RetryOn4xx != nil {
 		cfg.RetryOn4xx = *in.RetryOn4xx
@@ -83,7 +96,7 @@ func queueConfig(in QueueConfig) (store.QueueConfig, error) {
 		return cfg, invalid("min_backoff_seconds must not be negative")
 	case cfg.MaxBackoff < cfg.MinBackoff:
 		return cfg, invalid("max_backoff_seconds must be at least min_backoff_seconds")
-	case cfg.BackoffMultiplier < 1:
+	case cfg.BackoffMultiplier < 1 || math.IsNaN(cfg.BackoffMultiplier) || math.IsInf(cfg.BackoffMultiplier, 0):
 		return cfg, invalid("backoff_multiplier must be at least 1")
 	case cfg.Timeout < minTimeout || cfg.Timeout > maxTimeout:
 		return cfg, invalid("timeout_seconds must be between %d and %d", int(minTimeout.Seconds()), int(maxTimeout.Seconds()))
@@ -101,6 +114,9 @@ const (
 	maxURLLength            = 2048
 	maxIdempotencyKeyLength = 256
 	maxHeaders              = 64
+	maxHeaderNameLength     = 256
+	maxHeaderValueLength    = 8192
+	maxHeadersBytes         = 32768
 )
 
 var methods = []HTTPMethod{"GET", "POST", "PUT", "PATCH", "DELETE"}
@@ -143,9 +159,14 @@ func validateRequest(in request, maxBody int64) (validRequest, error) {
 		if len(*in.headers) > maxHeaders {
 			return r, invalid("at most %d headers are allowed", maxHeaders)
 		}
+		totalBytes := 0
 		for k, v := range *in.headers {
 			if err := validateHeader(k, v); err != nil {
 				return r, err
+			}
+			totalBytes += len(k) + len(v)
+			if totalBytes > maxHeadersBytes {
+				return r, invalid("headers exceed the %d byte limit", maxHeadersBytes)
 			}
 			r.headers[k] = v
 		}
@@ -161,6 +182,9 @@ func validateRequest(in request, maxBody int64) (validRequest, error) {
 	case in.body != nil:
 		r.body = []byte(*in.body)
 		if in.contentType != nil {
+			if !validHeaderValue(*in.contentType) || len(*in.contentType) > maxHeaderValueLength {
+				return r, invalid("content_type has an invalid value")
+			}
 			setContentType(r.headers, *in.contentType, true)
 		} else {
 			setContentType(r.headers, "text/plain; charset=utf-8", false)
@@ -193,7 +217,11 @@ func newTask(queue string, req EnqueueRequest, traceparent string, maxBody int64
 		if *req.DelaySeconds < 0 {
 			return nt, invalid("delay_seconds must not be negative")
 		}
-		nt.RunAt = now.Add(duration(*req.DelaySeconds))
+		d, ok := parseDuration(*req.DelaySeconds)
+		if !ok {
+			return nt, invalid("delay_seconds is out of range")
+		}
+		nt.RunAt = now.Add(d)
 	default:
 		nt.RunAt = now
 	}
@@ -205,8 +233,8 @@ func newTask(queue string, req EnqueueRequest, traceparent string, maxBody int64
 		nt.MaxAttempts = req.MaxAttempts
 	}
 	if req.TimeoutSeconds != nil {
-		d := duration(*req.TimeoutSeconds)
-		if d < minTimeout || d > maxTimeout {
+		d, ok := parseDuration(*req.TimeoutSeconds)
+		if !ok || d < minTimeout || d > maxTimeout {
 			return nt, invalid("timeout_seconds must be between %d and %d", int(minTimeout.Seconds()), int(maxTimeout.Seconds()))
 		}
 		nt.Timeout = &d
@@ -238,17 +266,17 @@ func validateURL(raw string) error {
 		return invalid("url must be at most %d characters", maxURLLength)
 	}
 	u, err := url.Parse(raw)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
 		return invalid("url must be an absolute http or https URL")
 	}
 	return nil
 }
 
 func validateHeader(name, value string) error {
-	if !validHeaderName(name) {
+	if len(name) > maxHeaderNameLength || !validHeaderName(name) {
 		return invalid("invalid header name %q", name)
 	}
-	if !validHeaderValue(value) {
+	if len(value) > maxHeaderValueLength || !validHeaderValue(value) {
 		return invalid("header %q has an invalid value", name)
 	}
 	if strings.HasPrefix(strings.ToLower(name), "workly-") {

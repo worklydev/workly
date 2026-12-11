@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"math"
 	"mime"
 	"strings"
 	"time"
@@ -9,10 +10,15 @@ import (
 	"github.com/worklydev/workly/internal/store"
 )
 
+const maxDurationSeconds = 10 * 365 * 24 * 3600 // 10 years; avoids int64 overflow in time.Duration
+
 func seconds(d time.Duration) float64 { return d.Seconds() }
 
-func duration(secs float64) time.Duration {
-	return time.Duration(secs * float64(time.Second)).Round(time.Millisecond)
+func parseDuration(secs float64) (time.Duration, bool) {
+	if math.IsNaN(secs) || math.IsInf(secs, 0) || math.Abs(secs) > maxDurationSeconds {
+		return 0, false
+	}
+	return time.Duration(secs * float64(time.Second)).Round(time.Millisecond), true
 }
 
 func toQueue(q store.Queue) Queue {
