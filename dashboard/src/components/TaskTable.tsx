@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, type ReactNode } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { RotateCcw, X } from 'lucide-react';
 import { Link, useNavigate } from 'react-router';
@@ -30,7 +30,7 @@ import { LastResult } from './LastResult';
 type Props = {
   pages: TaskPages;
   showQueue?: boolean;
-  empty: string;
+  empty: ReactNode;
   /** Whether a queue is paused, so its pending tasks don't read as about to run. */
   paused?: (queue: string) => boolean;
   /** Makes the columns it can sort by clickable. */
@@ -56,7 +56,7 @@ function TaskRows({ pages, showQueue, empty, paused = () => false, sorting }: Pr
   if (pages.isPending) return <Muted>Loading…</Muted>;
   if (pages.error) return <ErrorText error={pages.error} />;
   const tasks = page.items;
-  if (tasks.length === 0) return <Muted>{empty}</Muted>;
+  if (tasks.length === 0) return typeof empty === 'string' ? <Muted>{empty}</Muted> : empty;
 
   /** A column header, clickable when the list can sort by its field. */
   const head = (field: SortField, label: string, props: React.ComponentProps<'th'> = {}) =>

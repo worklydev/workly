@@ -246,6 +246,13 @@ function AddChannel({ emailEnabled, full }: { emailEnabled: boolean; full: boole
                 incoming webhook
               </a>{' '}
               for the channel alerts should go to, and paste its URL. It's kept secret: only its end is shown here.
+              {!emailEnabled && (
+                <>
+                  {' '}
+                  Email alerts require <span className="font-mono">WORKLY_SMTP_URL</span> and{' '}
+                  <span className="font-mono">WORKLY_SMTP_FROM</span>.
+                </>
+              )}
             </>
           )}
         </p>

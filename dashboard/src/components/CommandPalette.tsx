@@ -106,7 +106,9 @@ function Palette({ onClose, onCreate }: { onClose: () => void; onCreate: (what: 
         run: go(p.to),
       })),
       ...sortedQueues.map((x) => {
-        const hints = [x.paused && 'paused', isSystemQueue(x.name) && 'system'].filter(Boolean).join(' · ');
+        const hints = [x.paused ? 'paused' : x.auto_paused ? 'auto-paused' : '', isSystemQueue(x.name) && 'system']
+          .filter(Boolean)
+          .join(' · ');
         return {
           key: `queue:${x.name}`,
           group: 'Queues',
