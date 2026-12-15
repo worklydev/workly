@@ -1,6 +1,6 @@
 import { cn } from 'cn';
 import { keepPreviousData, useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Ban, Info, Pause, Pencil, Play, RotateCcw, Send, Trash2, X } from 'lucide-react';
+import { Ban, Inbox, Info, Pause, Pencil, Play, RotateCcw, Send, Trash2, X } from 'lucide-react';
 import { useState } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router';
 import {
@@ -24,6 +24,7 @@ import { usePage } from '../../hooks/usePage';
 import { useRange, useRangeSince } from '../../hooks/useRange';
 import { RangeTabs } from '../../components/RangeTabs';
 import { DisabledReason } from '../../components/DisabledReason';
+import { EmptyState } from '../../components/EmptyState';
 import { InlineFields } from '../../components/InlineFields';
 import { Notice } from '../../components/Notice';
 import { QueuePausedBadge } from '../../components/QueuePausedBadge';
@@ -475,6 +476,7 @@ function stateCounts(queue: Queue): Partial<Record<TaskState, number>> {
 
 function QueueTasks({ queue }: { queue: Queue }) {
   const [params, setParams] = useSearchParams();
+  const [enqueuing, setEnqueuing] = useState(false);
   const state = (params.get('state') ?? 'all') as TaskState | 'all';
   const lastError = params.get('last_error');
   // The counts are the whole queue's, so they'd contradict a filtered list.
@@ -531,13 +533,28 @@ function QueueTasks({ queue }: { queue: Queue }) {
           sorting={sorting}
           paused={() => queueHeld(queue)}
           empty={
-            lastError !== null
-              ? 'No tasks with this error.'
-              : state === 'all'
-                ? 'No tasks in this queue.'
-                : `No ${state} tasks.`
+            lastError !== null ? (
+              'No tasks with this error.'
+            ) : state !== 'all' ? (
+              `No ${state} tasks.`
+            ) : isSystemQueue(queue.name) ? (
+              <EmptyState icon={Inbox} title="No tasks in this queue" hint={systemQueuePurpose(queue.name)} />
+            ) : (
+              <EmptyState
+                icon={Inbox}
+                title="No tasks in this queue"
+                hint="Enqueue a task from your code or send a test one here."
+                action={
+                  <Button onClick={() => setEnqueuing(true)}>
+                    <Send />
+                    Enqueue task
+                  </Button>
+                }
+              />
+            )
           }
         />
+        <EnqueueTask queue={queue.name} open={enqueuing} onClose={() => setEnqueuing(false)} />
       </Section>
     </div>
   );

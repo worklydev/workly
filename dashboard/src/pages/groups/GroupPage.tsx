@@ -22,6 +22,7 @@ import { TaskTable } from '../../components/TaskTable';
 import { PAGE_SIZE } from '../../hooks/useListPage';
 import { errorMessage, LIVE } from '../../lib/api';
 import { groupFinished } from '../../lib/groups';
+import { queueHeld } from '../../lib/queues';
 import { taskPaging } from '../../lib/tasks';
 import { useTaskSort } from '../../lib/taskSort';
 import { Button } from '../../primitives/button';
@@ -183,7 +184,7 @@ function Tasks({ group }: { group: Group }) {
     placeholderData: keepPreviousData,
   });
   const queues = useQuery({ ...listQueuesOptions(), ...LIVE });
-  const paused = new Set(queues.data?.queues.filter((q) => q.paused).map((q) => q.name));
+  const paused = new Set(queues.data?.queues.filter(queueHeld).map((q) => q.name));
   const counts: Partial<Record<TaskState, number>> = {
     succeeded: group.succeeded,
     failed: group.failed,
@@ -192,32 +193,30 @@ function Tasks({ group }: { group: Group }) {
 
   return (
     <Section title="Tasks">
-      <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
-        <Tabs
-          value={state}
-          onValueChange={(value) => {
-            const next = new URLSearchParams(params);
-            if (value === 'all') next.delete('state');
-            else next.set('state', String(value));
-            setParams(next, { replace: true });
-          }}
-        >
-          <TabsList>
-            {STATES.map((s) => (
-              <TabsTab key={s} value={s} className="flex items-center gap-1.5">
-                {s === 'all' ? 'All' : s.charAt(0).toUpperCase() + s.slice(1)}
-                {s !== 'all' && (counts[s] ?? 0) > 0 && (
-                  <span
-                    className={s === 'failed' ? 'font-mono text-xs text-destructive' : 'font-mono text-xs text-faint'}
-                  >
-                    {counts[s]}
-                  </span>
-                )}
-              </TabsTab>
-            ))}
-          </TabsList>
-        </Tabs>
-      </div>
+      <Tabs
+        value={state}
+        onValueChange={(value) => {
+          const next = new URLSearchParams(params);
+          if (value === 'all') next.delete('state');
+          else next.set('state', String(value));
+          setParams(next, { replace: true });
+        }}
+      >
+        <TabsList>
+          {STATES.map((s) => (
+            <TabsTab key={s} value={s} className="flex items-center gap-1.5">
+              {s === 'all' ? 'All' : s.charAt(0).toUpperCase() + s.slice(1)}
+              {s !== 'all' && (counts[s] ?? 0) > 0 && (
+                <span
+                  className={s === 'failed' ? 'font-mono text-xs text-destructive' : 'font-mono text-xs text-faint'}
+                >
+                  {counts[s]}
+                </span>
+              )}
+            </TabsTab>
+          ))}
+        </TabsList>
+      </Tabs>
       <TaskTable
         pages={pages}
         showQueue

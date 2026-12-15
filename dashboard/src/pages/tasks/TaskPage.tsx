@@ -32,6 +32,7 @@ import { EnqueueTask } from '../queues/EnqueueTask';
 import { hasDoubleSlash, toCurl } from '../../lib/curl';
 import { useNow } from '../../hooks/useNow';
 import { displayState } from '../../lib/states';
+import { queueHeld } from '../../lib/queues';
 import { errorMessage, LIVE } from '../../lib/api';
 import { formatDate, formatDuration, prettyBody, shortId } from '../../lib/format';
 import { isSystemQueue } from '../../lib/queues';
@@ -95,10 +96,7 @@ export function TaskPage() {
             ...(task.workflow_step
               ? [{ label: 'Workflow step', value: <WorkflowStepLink step={task.workflow_step} /> }]
               : []),
-            // Step tasks never join groups.
-            ...(task.workflow_step && !task.group_id
-              ? []
-              : [{ label: 'Group', value: task.group_id ? <GroupLink id={task.group_id} /> : <None /> }]),
+            ...(task.group_id ? [{ label: 'Group', value: <GroupLink id={task.group_id} /> }] : []),
             {
               label: 'Callback',
               prose: true,
@@ -113,7 +111,7 @@ export function TaskPage() {
             { label: 'Created', value: <RelativeTime iso={task.created_at} /> },
             { label: 'First attempt', value: firstAttempt ? <RelativeTime iso={firstAttempt.started_at} /> : <None /> },
             { label: 'Timeout', value: `${task.timeout_seconds ?? queue?.timeout_seconds ?? '…'}s` },
-            { label: 'Idempotency key', value: task.idempotency_key ?? <None /> },
+            ...(task.idempotency_key ? [{ label: 'Idempotency key', value: task.idempotency_key }] : []),
           ]}
         />
       </div>
@@ -137,7 +135,7 @@ export function TaskPage() {
           value={task.last_attempt_at ? <RelativeTime iso={task.last_attempt_at} /> : <None />}
           detail={task.last_attempt_at ? formatDate(task.last_attempt_at, { seconds: false }) : undefined}
         />
-        <StatCard label="Next run" value={<NextRun task={task} now={now} paused={queue?.paused} />} />
+        <StatCard label="Next run" value={<NextRun task={task} now={now} paused={queue && queueHeld(queue)} />} />
         <StatCard
           label="Total time"
           value={<Duration task={task} />}

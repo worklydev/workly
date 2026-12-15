@@ -7,6 +7,7 @@ import type { SearchTasksData, TaskState } from '../../api';
 import { PageHeader } from '../../components/PageHeader';
 import { FirstTask } from '../queues/GettingStarted';
 import { TaskTable } from '../../components/TaskTable';
+import { isSystemQueue, queueHeld } from '../../lib/queues';
 import { taskPaging } from '../../lib/tasks';
 import { useTaskSort } from '../../lib/taskSort';
 import { LIVE } from '../../lib/api';
@@ -71,10 +72,13 @@ export function TasksPage() {
 
   const pages = useInfiniteQuery({ ...searchTasksInfiniteOptions({ query }), ...taskPaging, ...LIVE });
   const queues = useQuery({ ...listQueuesOptions(), ...LIVE });
-  const paused = new Set(queues.data?.queues.filter((q) => q.paused).map((q) => q.name));
+  const paused = new Set(queues.data?.queues.filter(queueHeld).map((q) => q.name));
+  const sortedQueues = [...(queues.data?.queues ?? [])].sort(
+    (a, b) => Number(isSystemQueue(a.name)) - Number(isSystemQueue(b.name)) || a.name.localeCompare(b.name),
+  );
   const queueItems = [
     { value: 'all', label: 'All queues' },
-    ...(queues.data?.queues ?? []).map((q) => ({ value: q.name, label: q.name })),
+    ...sortedQueues.map((q) => ({ value: q.name, label: q.name })),
   ];
 
   const submit = (e: React.FormEvent) => {
