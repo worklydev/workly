@@ -82,9 +82,23 @@ function SidebarContent({ onNavigate }: { onNavigate?: () => void }) {
         Workly
       </Link>
       <nav className="flex flex-1 flex-col gap-0.5 overflow-y-auto px-2.5 py-1">
-        {items.map((item) => (
+        {ITEMS.map((item) => (
           <NavLink key={item.to} item={item} active={item === active} signal={signals[item.to]} onClick={onNavigate} />
         ))}
+        {nav.length > 0 && (
+          <>
+            <div className="my-2 border-t border-border" />
+            {nav.map((item) => (
+              <NavLink
+                key={item.to}
+                item={item}
+                active={item === active}
+                signal={signals[item.to]}
+                onClick={onNavigate}
+              />
+            ))}
+          </>
+        )}
       </nav>
       <div className="hidden shrink-0 px-2.5 py-3 sm:block">
         <button
