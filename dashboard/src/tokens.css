@@ -1,73 +1,79 @@
-/* Tokens — see DESIGN.md. Flat surfaces, three text levels, one orange accent. */
+/* Tokens — see DESIGN.md.
+   Sumi (paper-stone & soot-ink) neutrals, Workly burnt orange primary,
+   Koke moss success, Kohaku amber warning, Ruri lapis charts. */
 :root {
-  /* Cool-tinted stone sidebar/frame a clear step below the crisp content sheet. */
-  --background: oklch(0.968 0.003 260);
-  --surface: oklch(0.996 0.001 260);
-  --foreground: oklch(0.19 0.006 260);
-  /* Gently stepped above the sidebar and distinct on the white sheet. */
-  --card: oklch(0.972 0.002 260);
-  --card-foreground: oklch(0.19 0.006 260);
-  --popover: oklch(0.996 0.001 260);
-  --popover-foreground: oklch(0.19 0.006 260);
-  --primary: oklch(0.63 0.195 45);
-  --primary-foreground: oklch(0.995 0 0);
-  --secondary: oklch(0.962 0.003 260);
-  --secondary-foreground: oklch(0.19 0.006 260);
-  --muted: oklch(0.946 0.003 260);
-  --muted-foreground: oklch(0.47 0.006 260);
-  --faint: oklch(0.61 0.005 260);
-  --accent: oklch(0.935 0.004 260);
-  --accent-foreground: oklch(0.19 0.006 260);
-  --success: oklch(0.55 0.145 150);
-  /* Yellow rather than amber, so it doesn't read as the accent. */
-  --warning: oklch(0.62 0.135 95);
-  /* Warning as a solid mark (run bars): warning text is dark enough to read, which goes olive as a fill. */
-  --warning-fill: oklch(0.82 0.15 88);
-  --destructive: oklch(0.575 0.205 27);
-  /* Chart series: muted, and clear of the accent and status hues. */
-  --chart-1: oklch(0.59 0.12 250);
-  --chart-2: oklch(0.61 0.1 195);
-  --chart-3: oklch(0.57 0.12 300);
-  --chart-4: oklch(0.63 0.1 340);
-  --chart-5: oklch(0.59 0.07 230);
-  --chart-other: oklch(0.8 0.003 260);
-  --border: oklch(0.18 0.006 260 / 8.5%);
-  --input: oklch(0.18 0.006 260 / 13%);
-  --ring: oklch(0.63 0.195 45);
+  /* Subtle warm Sumi stone frame beneath a crisp, bright content sheet. */
+  --background: oklch(0.964 0.0045 96);
+  --surface: oklch(0.996 0.0015 96);
+  --foreground: oklch(0.22 0.006 192);
+  /* Quiet warm-tinted fill for inputs, cards and code panels on the sheet. */
+  --card: oklch(0.972 0.003 96);
+  --card-foreground: oklch(0.22 0.006 192);
+  --popover: oklch(0.996 0.0015 96);
+  --popover-foreground: oklch(0.22 0.006 192);
+  /* Workly burnt persimmon-orange primary accent. */
+  --primary: oklch(0.605 0.178 42);
+  --primary-foreground: oklch(0.994 0.002 96);
+  --secondary: oklch(0.966 0.003 96);
+  --secondary-foreground: oklch(0.22 0.006 192);
+  --muted: oklch(0.946 0.004 96);
+  --muted-foreground: oklch(0.45 0.01 192);
+  --faint: oklch(0.61 0.008 135);
+  --accent: oklch(0.934 0.005 96);
+  --accent-foreground: oklch(0.22 0.006 192);
+  /* Koke (moss) botanical green for healthy / succeeded states. */
+  --success: oklch(0.515 0.095 128);
+  /* Kohaku (amber-gold) — clearly distinct in hue from burnt orange. */
+  --warning: oklch(0.585 0.125 76);
+  /* Kohaku luminous gold as a solid mark (run bars). */
+  --warning-fill: oklch(0.835 0.118 78);
+  /* Mineral cinnabar-vermilion red for failures. */
+  --destructive: oklch(0.545 0.185 25);
+  /* Chart series: Ruri lapis, Koke moss, Kohaku amber, plum, pine, Sumi ash. */
+  --chart-1: oklch(0.525 0.145 262);
+  --chart-2: oklch(0.55 0.09 128);
+  --chart-3: oklch(0.65 0.125 74);
+  --chart-4: oklch(0.545 0.11 315);
+  --chart-5: oklch(0.555 0.075 188);
+  --chart-other: oklch(0.765 0.008 120);
+  --border: oklch(0.22 0.008 185 / 9%);
+  --input: oklch(0.22 0.008 185 / 14%);
+  --ring: oklch(0.605 0.178 42);
   --radius: 0.5rem;
 }
 
 /* Starlight (the docs) marks dark mode with data-theme on <html>, not a class. */
 .dark,
 :root[data-theme='dark'] {
-  --background: oklch(0.185 0.005 260);
-  --surface: oklch(0.215 0.005 260);
-  --foreground: oklch(0.945 0.004 260);
-  --card: oklch(0.245 0.006 260);
-  --card-foreground: oklch(0.945 0.004 260);
+  /* Sumi soot-ink mineral charcoal. */
+  --background: oklch(0.18 0.006 192);
+  --surface: oklch(0.215 0.006 192);
+  --foreground: oklch(0.935 0.01 96);
+  --card: oklch(0.248 0.007 192);
+  --card-foreground: oklch(0.935 0.01 96);
   /* A step above cards, so menus and popovers lift cleanly off them. */
-  --popover: oklch(0.268 0.006 260);
-  --popover-foreground: oklch(0.945 0.004 260);
-  --primary: oklch(0.735 0.175 48);
-  --primary-foreground: oklch(0.17 0.006 260);
-  --secondary: oklch(0.245 0.006 260);
-  --secondary-foreground: oklch(0.945 0.004 260);
-  --muted: oklch(0.275 0.006 260);
-  --muted-foreground: oklch(0.71 0.006 260);
-  --faint: oklch(0.55 0.006 260);
-  --accent: oklch(0.285 0.006 260);
-  --accent-foreground: oklch(0.945 0.004 260);
-  --success: oklch(0.77 0.15 150);
-  --warning: oklch(0.85 0.14 95);
+  --popover: oklch(0.272 0.007 192);
+  --popover-foreground: oklch(0.935 0.01 96);
+  --primary: oklch(0.725 0.162 46);
+  --primary-foreground: oklch(0.175 0.006 192);
+  --secondary: oklch(0.248 0.007 192);
+  --secondary-foreground: oklch(0.935 0.01 96);
+  --muted: oklch(0.285 0.007 192);
+  --muted-foreground: oklch(0.715 0.008 135);
+  --faint: oklch(0.545 0.008 185);
+  --accent: oklch(0.295 0.007 192);
+  --accent-foreground: oklch(0.935 0.01 96);
+  --success: oklch(0.745 0.105 120);
+  --warning: oklch(0.84 0.115 78);
   --warning-fill: var(--warning);
-  --destructive: oklch(0.7 0.175 22);
-  --chart-1: oklch(0.72 0.12 250);
-  --chart-2: oklch(0.74 0.1 195);
-  --chart-3: oklch(0.7 0.12 300);
-  --chart-4: oklch(0.75 0.1 340);
-  --chart-5: oklch(0.7 0.07 230);
-  --chart-other: oklch(0.46 0.005 260);
-  --border: oklch(1 0 0 / 9%);
-  --input: oklch(1 0 0 / 14%);
-  --ring: oklch(0.735 0.175 48);
+  --destructive: oklch(0.685 0.165 25);
+  --chart-1: oklch(0.725 0.105 250);
+  --chart-2: oklch(0.745 0.1 120);
+  --chart-3: oklch(0.815 0.115 78);
+  --chart-4: oklch(0.705 0.1 315);
+  --chart-5: oklch(0.72 0.08 188);
+  --chart-other: oklch(0.465 0.008 185);
+  --border: oklch(0.95 0.008 96 / 9%);
+  --input: oklch(0.95 0.008 96 / 14%);
+  --ring: oklch(0.725 0.162 46);
 }

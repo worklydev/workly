@@ -1,3 +1,4 @@
+import { useRef } from 'react';
 import { Dialog as DialogPrimitive } from '@base-ui/react/dialog';
 import { X } from 'lucide-react';
 import { cn } from 'cn';
@@ -13,14 +14,19 @@ function SheetContent({
   className,
   children,
   hideClose = false,
+  initialFocus,
   ...props
 }: DialogPrimitive.Popup.Props & { hideClose?: boolean }) {
+  // Focus the sheet container itself rather than its first button (e.g. a prev/next arrow).
+  const popup = useRef<HTMLDivElement>(null);
   return (
     <DialogPrimitive.Portal>
-      <DialogPrimitive.Backdrop className="fixed inset-0 z-50 bg-black/30 backdrop-blur-[1px] duration-150 data-open:animate-in data-open:fade-in-0 data-closed:animate-out data-closed:fade-out-0" />
+      <DialogPrimitive.Backdrop className="fixed inset-0 z-50 bg-black/30 transition-opacity duration-150 data-ending-style:opacity-0 data-starting-style:opacity-0" />
       <DialogPrimitive.Popup
+        ref={popup}
+        initialFocus={initialFocus ?? popup}
         className={cn(
-          'fixed inset-y-0 right-0 z-50 flex w-[min(42rem,100vw)] flex-col border-l border-input bg-surface text-foreground shadow-xl shadow-black/25 outline-none duration-200 data-open:animate-in data-open:slide-in-from-right data-closed:animate-out data-closed:slide-out-to-right sm:inset-y-2 sm:right-2 sm:rounded-xl sm:border',
+          'fixed inset-y-0 right-0 z-50 flex w-[min(42rem,100vw)] flex-col border-l border-input bg-surface text-foreground shadow-xl shadow-black/20 transition-[transform,opacity] duration-150 ease-out outline-none data-ending-style:translate-x-6 data-ending-style:opacity-0 data-starting-style:translate-x-6 data-starting-style:opacity-0 sm:inset-y-2 sm:right-2 sm:rounded-xl sm:border',
           className,
         )}
         {...props}

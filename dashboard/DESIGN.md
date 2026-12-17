@@ -22,20 +22,22 @@ Live reference: **`/design`** in the dashboard (`src/pages/DesignPage.tsx`). Tok
 
 ## Tokens
 
+Mineral pigments keep both themes warm and grounded: **Sumi** (warm paper-stone in light, deep soot-ink charcoal in dark), **Workly burnt orange** primary, **Koke** moss success, **Kohaku** amber warning, **Ruri** lapis charts, and mineral vermilion destructive.
+
 | token                                 | dark                   | light                  | use                                           |
 | ------------------------------------- | ---------------------- | ---------------------- | --------------------------------------------- |
-| `background`                          | oklch(0.185 0.005 260) | oklch(0.968 0.003 260) | sidebar, outer frame                          |
+| `background`                          | oklch(0.180 0.006 192) | oklch(0.964 0.0045 96) | sidebar, outer frame (Sumi ink / stone)       |
 | `surface`                             | 0.215                  | 0.996                  | framed main content sheet                     |
-| `card`                                | 0.245                  | 0.972                  | cards, inputs, secondary buttons, code panels |
-| `muted`                               | 0.275                  | 0.946                  | hover, active nav, neutral badge              |
-| `border`                              | white 9%               | dark 8.5%              | hairlines                                     |
-| `input`                               | white 14%              | dark 13%               | control borders                               |
-| `foreground`                          | 0.945                  | 0.19                   | primary text                                  |
-| `muted-foreground`                    | 0.71                   | 0.47                   | secondary text, table headers                 |
-| `faint`                               | 0.55                   | 0.61                   | meta, placeholders, icons                     |
-| `primary`                             | orange                 | orange (darker)        | accent                                        |
-| `success` / `warning` / `destructive` | green / yellow / red   |                        | status tints                                  |
-| `warning-fill`                        | = warning              | brighter yellow        | warning as a solid mark (run bars)            |
+| `card`                                | 0.248                  | 0.972                  | cards, inputs, secondary buttons, code panels |
+| `muted`                               | 0.285                  | 0.946                  | hover, active nav, neutral badge              |
+| `border`                              | warm white 9%          | ink 9%                 | hairlines                                     |
+| `input`                               | warm white 14%         | ink 14%                | control borders                               |
+| `foreground`                          | 0.935                  | 0.220                  | primary text                                  |
+| `muted-foreground`                    | 0.715                  | 0.450                  | secondary text, table headers                 |
+| `faint`                               | 0.545                  | 0.610                  | meta, placeholders, icons                     |
+| `primary`                             | burnt orange           | burnt orange (darker)  | accent                                        |
+| `success` / `warning` / `destructive` | Koke / Kohaku / Shu    |                        | mineral status tints                          |
+| `warning-fill`                        | = warning              | luminous Kohaku gold   | warning as a solid mark (run bars)            |
 
 ## Type scale
 
@@ -107,6 +109,11 @@ Nav: an icon plus a label. Inactive items are `text-muted-foreground`. The activ
 - Use `font-semibold`/`font-bold`, or `shadow-*` on surfaces.
 - Use raw Tailwind colors (`amber-500`, `zinc-800`). Use tokens.
 - Put solid accent fills on anything that isn't the primary CTA.
+- Put textures behind dense data tables, forms, or code blocks.
+
+## Texture (`src/primitives/texture.tsx`)
+
+One signature texture only: **`AutumnRidge`** (`#24160F → #EAC08C`) with a fine `6px` micro-diamond halftone (pure inline SVG + CSS gradient, zero images). Edge-mask it softly into `surface` for brand moments (sign-in, first-run onboarding, masthead edges) and never place it behind tables, stat strips, forms, or code blocks.
 
 ---
 
