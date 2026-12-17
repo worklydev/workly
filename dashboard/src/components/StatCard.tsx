@@ -26,7 +26,7 @@ export function StatStrip({ className, children }: { className?: string; childre
   return (
     <InStrip value={true}>
       {/* The gaps show the container's fill: that's the hairlines. */}
-      <div className={cn('grid gap-px overflow-hidden rounded-lg border border-border bg-border', className)}>
+      <div className={cn('grid shrink-0 gap-px overflow-hidden rounded-lg border border-border bg-border', className)}>
         {children}
       </div>
     </InStrip>

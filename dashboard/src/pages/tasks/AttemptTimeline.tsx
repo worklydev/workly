@@ -32,7 +32,8 @@ export function AttemptTimeline({
   const [hovered, setHovered] = useState<string>();
   const now = useNow(1_000);
   const running = task.state === 'running';
-  if (attempts.length === 0) return null;
+  // A single finished attempt has no retry/backoff story to visualize; show once there are 2+ attempts (or a retry in flight).
+  if (attempts.length === 0 || (attempts.length === 1 && !running)) return null;
 
   // Attempts come oldest-first from the API.
   const firstStart = ms(attempts[0].started_at);
