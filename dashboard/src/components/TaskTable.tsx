@@ -1,13 +1,14 @@
-import { useState, type ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { RotateCcw, X } from 'lucide-react';
-import { Link, useNavigate } from 'react-router';
+import { Link } from 'react-router';
 import { cn } from 'cn';
 import { Stale } from './Stale';
 import { cancelTask, retryTask } from '../api';
 import { cancelTaskMutation, retryTaskMutation } from '../api/@tanstack/react-query.gen';
 import type { Task } from '../api';
 import { useNow } from '../hooks/useNow';
+import { useToast } from '../hooks/useToast';
 import { errorMessage } from '../lib/api';
 import { useFromHere } from '../lib/from';
 import { formatTarget, sharedHost, shortId } from '../lib/format';
@@ -26,6 +27,7 @@ import { ErrorText, Muted } from './QueryState';
 import { RelativeTime } from './RelativeTime';
 import { TaskStateBadge } from './states';
 import { LastResult } from './LastResult';
+import { TaskDrawer } from './TaskDrawer';
 
 type Props = {
   pages: TaskPages;
@@ -47,16 +49,46 @@ export function TaskTable(props: Props) {
 }
 
 function TaskRows({ pages, showQueue, empty, paused = () => false, sorting }: Props) {
-  const navigate = useNavigate();
   const from = useFromHere();
   // Scheduled tasks become due without their data changing.
   const now = useNow(5_000);
   const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
+  const [inspectId, setInspectId] = useState<string | null>(null);
+  const [focusedIndex, setFocusedIndex] = useState<number>(-1);
   const page = useCursorPages(pages, (p) => p.tasks);
+  const tasks = page.items;
+
+  // j / k moves keyboard focus across rows; Enter / Space opens the slide-over inspector.
+  useEffect(() => {
+    if (tasks.length === 0 || inspectId !== null) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) return;
+      if (document.querySelector('[role="dialog"]')) return;
+      if (e.key === 'j') {
+        e.preventDefault();
+        setFocusedIndex((i) => Math.min(tasks.length - 1, i + 1));
+      } else if (e.key === 'k') {
+        e.preventDefault();
+        setFocusedIndex((i) => (i <= 0 ? 0 : i - 1));
+      } else if ((e.key === 'Enter' || e.key === ' ') && focusedIndex >= 0 && focusedIndex < tasks.length) {
+        e.preventDefault();
+        setInspectId(tasks[focusedIndex].id);
+      } else if (e.key === 'Escape' && focusedIndex >= 0) {
+        setFocusedIndex(-1);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [tasks, inspectId, focusedIndex]);
+
   if (pages.isPending) return <Muted>Loading…</Muted>;
   if (pages.error) return <ErrorText error={pages.error} />;
-  const tasks = page.items;
   if (tasks.length === 0) return typeof empty === 'string' ? <Muted>{empty}</Muted> : empty;
+
+  const inspectIndex = inspectId ? tasks.findIndex((t) => t.id === inspectId) : -1;
+  const inspectedTask = inspectIndex >= 0 ? tasks[inspectIndex] : undefined;
 
   /** A column header, clickable when the list can sort by its field. */
   const head = (field: SortField, label: string, props: React.ComponentProps<'th'> = {}) =>
@@ -126,57 +158,93 @@ function TaskRows({ pages, showQueue, empty, paused = () => false, sorting }: Pr
           </TableRow>
         </TableHeader>
         <TableBody>
-          {tasks.map((t) => (
-            <TableRow
-              key={t.id}
-              className="cursor-pointer data-[state=selected]:bg-muted/40"
-              data-state={selected.has(t.id) ? 'selected' : undefined}
-              onClick={() => navigate(`/tasks/${t.id}`, { state: from })}
-            >
-              <TableCell onClick={(e) => e.stopPropagation()}>
-                <Checkbox checked={selected.has(t.id)} onChange={() => toggle(t.id)} label={`Select ${t.id}`} />
-              </TableCell>
-              <TableCell className="font-mono text-xs whitespace-nowrap">
-                <Link to={`/tasks/${t.id}`} state={from} title={t.id} onClick={(e) => e.stopPropagation()}>
-                  {shortId(t.id)}
-                </Link>
-              </TableCell>
-              {showQueue && (
-                <TableCell className="max-w-32 truncate" title={t.queue}>
-                  {t.queue}
-                </TableCell>
-              )}
-              <TableCell>
-                <TaskStateBadge state={displayState(t, now)} />
-              </TableCell>
-              <TableCell className={cn('text-right font-mono text-xs', wide)}>{t.attempt_count}</TableCell>
-              <TableCell className="max-w-64 truncate text-xs">
-                <LastResult result={t} />
-              </TableCell>
-              <TableCell className="text-xs text-muted-foreground">
-                <NextRun task={t} now={now} paused={paused(t.queue)} />
-              </TableCell>
-              <TableCell className={cn('text-xs text-muted-foreground', lastRun)}>
-                {t.last_attempt_at ? <RelativeTime iso={t.last_attempt_at} /> : <span className="text-faint">—</span>}
-              </TableCell>
-              <TableCell className="text-xs text-muted-foreground">
-                <RelativeTime iso={t.created_at} />
-              </TableCell>
-              {/* Takes the width left over, at least 5rem, rather than widening the table. */}
-              <TableCell
-                className={cn('w-full max-w-0 min-w-20 truncate font-mono text-xs text-faint', wide)}
-                title={t.url}
+          {tasks.map((t, index) => {
+            const isInspected = inspectId === t.id;
+            const isFocused = focusedIndex === index;
+            return (
+              <TableRow
+                key={t.id}
+                className={cn(
+                  'cursor-pointer data-[state=selected]:bg-muted/40',
+                  (isInspected || isFocused) && 'bg-muted/70 shadow-[inset_2px_0_0_var(--primary)]',
+                )}
+                data-state={selected.has(t.id) ? 'selected' : undefined}
+                onClick={() => {
+                  setFocusedIndex(index);
+                  setInspectId(t.id);
+                }}
               >
-                {formatTarget(t.method, t.url, host)}
-              </TableCell>
-              <TableCell className="py-0" onClick={(e) => e.stopPropagation()}>
-                <RowActions task={t} />
-              </TableCell>
-            </TableRow>
-          ))}
+                <TableCell onClick={(e) => e.stopPropagation()}>
+                  <Checkbox checked={selected.has(t.id)} onChange={() => toggle(t.id)} label={`Select ${t.id}`} />
+                </TableCell>
+                <TableCell className="font-mono text-xs whitespace-nowrap">
+                  <Link
+                    to={`/tasks/${t.id}`}
+                    state={from}
+                    title={`${t.id} (click ID to open full page, or row to inspect)`}
+                    className="hover:text-primary hover:underline"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    {shortId(t.id)}
+                  </Link>
+                </TableCell>
+                {showQueue && (
+                  <TableCell className="max-w-32 truncate" title={t.queue}>
+                    {t.queue}
+                  </TableCell>
+                )}
+                <TableCell>
+                  <TaskStateBadge state={displayState(t, now)} />
+                </TableCell>
+                <TableCell className={cn('text-right font-mono text-xs', wide)}>{t.attempt_count}</TableCell>
+                <TableCell className="max-w-64 truncate text-xs">
+                  <LastResult result={t} />
+                </TableCell>
+                <TableCell className="text-xs text-muted-foreground">
+                  <NextRun task={t} now={now} paused={paused(t.queue)} />
+                </TableCell>
+                <TableCell className={cn('text-xs text-muted-foreground', lastRun)}>
+                  {t.last_attempt_at ? <RelativeTime iso={t.last_attempt_at} /> : <span className="text-faint">—</span>}
+                </TableCell>
+                <TableCell className="text-xs text-muted-foreground">
+                  <RelativeTime iso={t.created_at} />
+                </TableCell>
+                {/* Takes the width left over, at least 5rem, rather than widening the table. */}
+                <TableCell
+                  className={cn('w-full max-w-0 min-w-20 truncate font-mono text-xs text-faint', wide)}
+                  title={t.url}
+                >
+                  {formatTarget(t.method, t.url, host)}
+                </TableCell>
+                <TableCell className="py-0" onClick={(e) => e.stopPropagation()}>
+                  <RowActions task={t} />
+                </TableCell>
+              </TableRow>
+            );
+          })}
         </TableBody>
       </Table>
       <CursorPager page={page} noun="tasks" />
+      <TaskDrawer
+        taskId={inspectId}
+        initialTask={inspectedTask}
+        from={from}
+        hasPrev={inspectIndex > 0}
+        hasNext={inspectIndex >= 0 && inspectIndex < tasks.length - 1}
+        onPrev={() => {
+          if (inspectIndex > 0) {
+            setFocusedIndex(inspectIndex - 1);
+            setInspectId(tasks[inspectIndex - 1].id);
+          }
+        }}
+        onNext={() => {
+          if (inspectIndex >= 0 && inspectIndex < tasks.length - 1) {
+            setFocusedIndex(inspectIndex + 1);
+            setInspectId(tasks[inspectIndex + 1].id);
+          }
+        }}
+        onClose={() => setInspectId(null)}
+      />
     </div>
   );
 }
@@ -226,19 +294,30 @@ function noRetry(t: Task): string | undefined {
 
 function RowActions({ task }: { task: Task }) {
   const qc = useQueryClient();
-  const onSuccess = () => qc.invalidateQueries();
-  const retry = useMutation({ ...retryTaskMutation(), onSuccess });
-  const cancel = useMutation({ ...cancelTaskMutation(), onSuccess });
+  const toast = useToast();
+  const retry = useMutation({
+    ...retryTaskMutation(),
+    onSuccess: () => {
+      qc.invalidateQueries();
+      toast.show({
+        title: finished(task) ? 'Task queued for retry' : 'Task scheduled to run now',
+        description: task.id,
+      });
+    },
+    onError: (err) => toast.error('Could not retry task', errorMessage(err)),
+  });
+  const cancel = useMutation({
+    ...cancelTaskMutation(),
+    onSuccess: () => {
+      qc.invalidateQueries();
+      toast.show({ title: 'Task cancelled', description: task.id });
+    },
+    onError: (err) => toast.error('Could not cancel task', errorMessage(err)),
+  });
   const path = { path: { id: task.id } };
-  const error = retry.error ?? cancel.error;
 
   return (
     <div className="flex items-center justify-end gap-0.5 opacity-60 transition-opacity group-hover/row:opacity-100 focus-within:opacity-100">
-      {error && (
-        <span className="text-xs text-destructive" title={errorMessage(error)}>
-          failed
-        </span>
-      )}
       <DisabledReason reason={noRetry(task)}>
         <Button
           variant="ghost"
@@ -286,7 +365,7 @@ type Bulk = { action: 'retry' | 'cancel'; ids: string[] };
 /** The list's sort sits in the same row, so the table has one line of controls above it, not two. */
 function BulkActions({ tasks, sorting, onDone }: { tasks: Task[]; sorting?: TaskSorting; onDone: () => void }) {
   const qc = useQueryClient();
-  const [result, setResult] = useState<string>();
+  const toast = useToast();
   const retryable = tasks.filter((t) => noRetry(t) === undefined);
   const steps = tasks.filter((t) => t.workflow_step).length;
   const cancellable = tasks.filter((t) => !finished(t));
@@ -298,7 +377,9 @@ function BulkActions({ tasks, sorting, onDone }: { tasks: Task[]; sorting?: Task
     },
     onSuccess: ({ action, done, failed }) => {
       const verb = action === 'retry' ? 'Retried' : 'Cancelled';
-      setResult(`${verb} ${done} ${done === 1 ? 'task' : 'tasks'}${failed ? `; ${failed} failed` : ''}.`);
+      const msg = `${verb} ${done} ${done === 1 ? 'task' : 'tasks'}${failed ? `; ${failed} failed` : ''}`;
+      if (failed > 0) toast.error(msg);
+      else toast.show({ title: msg });
       onDone();
       qc.invalidateQueries();
     },
@@ -310,7 +391,6 @@ function BulkActions({ tasks, sorting, onDone }: { tasks: Task[]; sorting?: Task
       <span className={tasks.length ? 'text-foreground' : 'text-faint'}>
         {tasks.length ? `${tasks.length} selected` : 'None selected'}
       </span>
-      {result && !tasks.length && <span className="text-muted-foreground">{result}</span>}
       <div className="ml-auto flex flex-wrap items-center gap-x-1 gap-y-1">
         {/* On phones the column headers' arrows say it; the row is for the actions. */}
         {sorting && (

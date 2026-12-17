@@ -14,6 +14,7 @@ import { ErrorText, Muted } from '../components/QueryState';
 import { RelativeTime } from '../components/RelativeTime';
 import { Section } from '../components/Section';
 import { usePage } from '../hooks/usePage';
+import { useToast } from '../hooks/useToast';
 import { errorMessage } from '../lib/api';
 import {
   useQueueFailureGroups,
@@ -194,7 +195,15 @@ function WorkflowFailures({ failures }: { failures: ReturnType<typeof useWorkflo
 
 function ScheduleFailureRow({ group: g, from }: { group: RunFailureGroup; from: ReturnType<typeof useFromHere> }) {
   const qc = useQueryClient();
-  const retry = useMutation({ ...retryRunMutation(), onSuccess: () => qc.invalidateQueries() });
+  const toast = useToast();
+  const retry = useMutation({
+    ...retryRunMutation(),
+    onSuccess: () => {
+      qc.invalidateQueries();
+      toast.show({ title: `Retrying ${g.schedule} run`, description: g.latest.id });
+    },
+    onError: (err) => toast.error('Could not retry run', errorMessage(err)),
+  });
   return (
     <TableRow>
       <TableCell className="font-medium">
@@ -247,7 +256,15 @@ function ScheduleFailureRow({ group: g, from }: { group: RunFailureGroup; from: 
 
 function WorkflowFailureRow({ group: g }: { group: WorkflowFailureGroup }) {
   const qc = useQueryClient();
-  const retry = useMutation({ ...retryWorkflowRunMutation(), onSuccess: () => qc.invalidateQueries() });
+  const toast = useToast();
+  const retry = useMutation({
+    ...retryWorkflowRunMutation(),
+    onSuccess: () => {
+      qc.invalidateQueries();
+      toast.show({ title: `Retrying ${g.workflow} run`, description: g.latest.id });
+    },
+    onError: (err) => toast.error('Could not retry workflow run', errorMessage(err)),
+  });
   const workflow = `/workflows/${encodeURIComponent(g.workflow)}`;
   return (
     <TableRow>
@@ -325,7 +342,18 @@ function AlertsLink() {
 function GroupRow({ group: g }: { group: QueueFailureGroup }) {
   const qc = useQueryClient();
   const from = useFromHere();
-  const retry = useMutation({ ...retryFailedTasksMutation(), onSuccess: () => qc.invalidateQueries() });
+  const toast = useToast();
+  const retry = useMutation({
+    ...retryFailedTasksMutation(),
+    onSuccess: (res) => {
+      qc.invalidateQueries();
+      toast.show({
+        title: `Retrying ${formatCount(res.retried)} failed ${res.retried === 1 ? 'task' : 'tasks'}`,
+        description: g.queue,
+      });
+    },
+    onError: (err) => toast.error('Could not retry failed tasks', errorMessage(err)),
+  });
   const body = g.response_body?.replace(/\s+/g, ' ').trim();
   const tasks = `/queues/${encodeURIComponent(g.queue)}?${new URLSearchParams({ state: 'failed', last_error: g.error })}`;
 

@@ -5,6 +5,7 @@ import { startWorkflowRunMutation } from '../../api/@tanstack/react-query.gen';
 import type { StartWorkflowRun } from '../../api';
 import { FormGroup, FormRow } from '../../components/FormRows';
 import { errorMessage } from '../../lib/api';
+import { useToast } from '../../hooks/useToast';
 import { Button } from '../../primitives/button';
 import { Dialog, DialogContent, DialogTitle } from '../../primitives/dialog';
 import { Input } from '../../primitives/input';
@@ -22,6 +23,7 @@ export function TriggerWorkflow({ workflow, open, onClose }: { workflow: string;
 function TriggerForm({ workflow, onClose }: { workflow: string; onClose: () => void }) {
   const qc = useQueryClient();
   const navigate = useNavigate();
+  const toast = useToast();
   const [input, setInput] = useState('');
   const [key, setKey] = useState('');
   const [problem, setProblem] = useState<string>();
@@ -30,6 +32,7 @@ function TriggerForm({ workflow, onClose }: { workflow: string; onClose: () => v
     onSuccess: async (run) => {
       await qc.invalidateQueries();
       onClose();
+      toast.show({ title: `Started ${workflow}`, description: run.id });
       navigate(`/workflow-runs/${run.id}`);
     },
   });

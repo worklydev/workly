@@ -6,6 +6,7 @@ import { putQueueMutation } from '../../api/@tanstack/react-query.gen';
 import type { Queue, QueueConfig } from '../../api';
 import { FormGroup, FormRow, Unit } from '../../components/FormRows';
 import { errorMessage } from '../../lib/api';
+import { useToast } from '../../hooks/useToast';
 import { isSystemQueue } from '../../lib/queues';
 import { RETRY_4XX } from '../../lib/policy';
 import { Button } from '../../primitives/button';
@@ -97,6 +98,7 @@ export const NAME_RE = /^[a-z0-9_-]{1,64}$/;
 function PolicyForm({ queue, onClose }: { queue?: Queue; onClose: () => void }) {
   const qc = useQueryClient();
   const navigate = useNavigate();
+  const toast = useToast();
   const creating = queue === undefined;
   const [name, setName] = useState('');
   const [form, setForm] = useState(() => toForm(queue));
@@ -106,6 +108,7 @@ function PolicyForm({ queue, onClose }: { queue?: Queue; onClose: () => void }) 
     onSuccess: async (q) => {
       await qc.invalidateQueries();
       onClose();
+      toast.show({ title: creating ? `Created queue ${q.name}` : `Updated ${q.name}` });
       if (creating) navigate(`/queues/${q.name}`);
     },
   });

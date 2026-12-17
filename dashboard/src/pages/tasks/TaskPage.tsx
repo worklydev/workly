@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { cn } from 'cn';
-import { ChevronDown, Copy, RotateCcw } from 'lucide-react';
+import { Copy, RotateCcw } from 'lucide-react';
 import { useState } from 'react';
 import { Link, useParams } from 'react-router';
 import {
@@ -13,7 +13,7 @@ import {
   retryTaskMutation,
 } from '../../api/@tanstack/react-query.gen';
 import type { Attempt, Queue, Task, TaskWorkflowStep } from '../../api';
-import { CodePanel } from '../../components/CodePanel';
+import { HttpPanel } from '../../components/HttpPanel';
 import { ConfirmButton } from '../../components/ConfirmButton';
 import { DisabledReason } from '../../components/DisabledReason';
 import { CopyButton } from '../../components/CopyButton';
@@ -31,10 +31,11 @@ import { NextRun } from '../../components/TaskTable';
 import { EnqueueTask } from '../queues/EnqueueTask';
 import { hasDoubleSlash, toCurl } from '../../lib/curl';
 import { useNow } from '../../hooks/useNow';
+import { useToast } from '../../hooks/useToast';
 import { displayState } from '../../lib/states';
 import { queueHeld } from '../../lib/queues';
 import { errorMessage, LIVE } from '../../lib/api';
-import { formatDate, formatDuration, prettyBody, shortId } from '../../lib/format';
+import { formatDate, formatDuration, shortId } from '../../lib/format';
 import { isSystemQueue } from '../../lib/queues';
 import { WORKFLOW_QUEUE } from '../../lib/workflows';
 import { Button } from '../../primitives/button';
@@ -115,7 +116,7 @@ export function TaskPage() {
           ]}
         />
       </div>
-      <Notices task={task} queue={queue} attempts={attempts?.attempts} />
+      <TaskNotices task={task} queue={queue} attempts={attempts?.attempts} />
       <StatStrip className="grid-cols-2 sm:grid-cols-5">
         {/* Not "n of max": a retried task gets a fresh budget but keeps counting attempts. */}
         <StatCard
@@ -142,7 +143,7 @@ export function TaskPage() {
           detail={task.finished_at ? (task.retried_at ? 'since the last retry' : 'from enqueue') : undefined}
         />
       </StatStrip>
-      <Request task={task} />
+      <TaskRequest task={task} />
       {task.on_complete && (
         <CallbackSection
           callback={task.on_complete}
@@ -240,14 +241,27 @@ function GroupLink({ id }: { id: string }) {
   );
 }
 
-function TaskActions({ task }: { task: Task }) {
+export function TaskActions({ task }: { task: Task }) {
   const qc = useQueryClient();
+  const toast = useToast();
   const [duplicating, setDuplicating] = useState(false);
-  const onSuccess = () => qc.invalidateQueries();
-  const cancel = useMutation({ ...cancelTaskMutation(), onSuccess });
-  const retry = useMutation({ ...retryTaskMutation(), onSuccess });
+  const cancel = useMutation({
+    ...cancelTaskMutation(),
+    onSuccess: () => {
+      qc.invalidateQueries();
+      toast.show({ title: 'Task cancelled', description: task.id });
+    },
+    onError: (err) => toast.error('Could not cancel task', errorMessage(err)),
+  });
+  const retry = useMutation({
+    ...retryTaskMutation(),
+    onSuccess: () => {
+      qc.invalidateQueries();
+      toast.show({ title: finished ? 'Task queued for retry' : 'Task scheduled to run now', description: task.id });
+    },
+    onError: (err) => toast.error('Could not retry task', errorMessage(err)),
+  });
   const path = { path: { id: task.id } };
-  const error = cancel.error ?? retry.error;
   const finished = task.state === 'succeeded' || task.state === 'failed' || task.state === 'cancelled';
   // A step's task belongs to its run: it is retried by starting a new run, and
   // a copy of its request (Workly-* headers and all) wouldn't be a step. Nothing
@@ -257,7 +271,6 @@ function TaskActions({ task }: { task: Task }) {
 
   return (
     <>
-      {error && <span className="text-xs text-destructive">{errorMessage(error)}</span>}
       {duplicable && (
         <>
           <Button
@@ -300,7 +313,7 @@ function TaskActions({ task }: { task: Task }) {
 }
 
 /** The answer to "why isn't this task done?", when there is one. */
-function Notices({ task, queue, attempts }: { task: Task; queue?: Queue; attempts?: Attempt[] }) {
+export function TaskNotices({ task, queue, attempts }: { task: Task; queue?: Queue; attempts?: Attempt[] }) {
   if (task.state === 'pending' && queue?.paused) {
     return <Notice tone="warning">Queue {queue.name} is paused. This task won't run until it's resumed.</Notice>;
   }
@@ -383,23 +396,13 @@ function whyFailed(task: Task, queue: Queue, attempts: Attempt[]): React.ReactNo
   return null;
 }
 
-function Request({ task }: { task: Task }) {
+export function TaskRequest({ task, defaultOpen }: { task: Task; defaultOpen?: boolean }) {
   const qc = useQueryClient();
   // A failed task's payload is usually the next thing to check.
-  const [open, setOpen] = useState(task.state === 'failed');
+  const initialOpen = defaultOpen ?? task.state === 'failed';
+  const [open, setOpen] = useState(initialOpen);
   const deliveryOptions = getTaskDeliveryOptions({ path: { id: task.id } });
   const { data: delivery } = useQuery({ ...deliveryOptions, enabled: open });
-  const body = task.payload !== undefined ? JSON.stringify(task.payload, null, 2) : task.body && prettyBody(task.body);
-  const headers = Object.entries(task.headers)
-    .map(([k, v]) => `${k}: ${v}`)
-    .join('\n');
-  // The headers Workly adds, shown fainter than the task's own.
-  const own = new Set(Object.keys(task.headers).map((k) => k.toLowerCase()));
-  const added = Object.entries(delivery?.headers ?? {})
-    .filter(([k]) => !own.has(k.toLowerCase()))
-    .sort(([a], [b]) => a.localeCompare(b))
-    .map(([k, v]) => `${k}: ${v}`)
-    .join('\n');
   // Fetched on click, so the signature is fresh.
   const curl = async () => toCurl(await qc.fetchQuery({ ...deliveryOptions, staleTime: 0 }));
 
@@ -414,34 +417,17 @@ function Request({ task }: { task: Task }) {
         />
       }
     >
-      <CodePanel
-        title={
-          <div className="flex items-center justify-between gap-4">
-            <span className="min-w-0 truncate font-mono" title={task.url}>
-              {task.method} {task.url}
-            </span>
-            <button
-              type="button"
-              className="flex shrink-0 cursor-pointer items-center gap-1 text-faint hover:text-muted-foreground"
-              aria-expanded={open}
-              onClick={() => setOpen(!open)}
-            >
-              <ChevronDown className={cn('size-3.5 transition-transform', open && 'rotate-180')} />
-              {open ? 'Hide request details' : 'Show request details'}
-            </button>
-          </div>
-        }
-      >
-        {open ? (
-          <>
-            {headers}
-            {headers && added ? '\n' : ''}
-            {added && <span className="text-faint">{added}</span>}
-            {(headers || added) && body ? '\n\n' : ''}
-            {body || (headers || added ? '' : <span className="text-faint">No headers or body</span>)}
-          </>
-        ) : undefined}
-      </CodePanel>
+      <HttpPanel
+        method={task.method}
+        url={task.url}
+        headers={task.headers}
+        addedHeaders={delivery?.headers}
+        payload={task.payload}
+        body={task.body}
+        collapsible
+        defaultOpen={initialOpen}
+        onToggle={setOpen}
+      />
       {hasDoubleSlash(task.url) && (
         <p className="text-xs text-warning">
           The URL's path has a double slash (//). Many servers route that differently, often to a 404.

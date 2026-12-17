@@ -17,7 +17,13 @@ const STATE = {
 export function TaskStateBadge({ state }: { state: DisplayState }) {
   const { variant, dot, title } = STATE[state];
   return (
-    <Badge variant={variant} dot={dot} title={title} className={state === 'cancelled' ? 'text-faint' : undefined}>
+    <Badge
+      variant={variant}
+      dot={dot}
+      pulse={state === 'running'}
+      title={title}
+      className={state === 'cancelled' ? 'text-faint' : undefined}
+    >
       {state}
     </Badge>
   );
@@ -33,7 +39,7 @@ const GROUP_STATUS = {
 export function GroupStatusBadge({ status }: { status: GroupStatus }) {
   const { variant, dot, title } = GROUP_STATUS[status];
   return (
-    <Badge variant={variant} dot={dot} title={title}>
+    <Badge variant={variant} dot={dot} pulse={status === 'running'} title={title}>
       {status}
     </Badge>
   );
@@ -49,7 +55,13 @@ const WORKFLOW_RUN_STATUS = {
 export function WorkflowRunStatusBadge({ status }: { status: WorkflowRunStatus }) {
   const { variant, dot, title } = WORKFLOW_RUN_STATUS[status];
   return (
-    <Badge variant={variant} dot={dot} title={title} className={status === 'cancelled' ? 'text-faint' : undefined}>
+    <Badge
+      variant={variant}
+      dot={dot}
+      pulse={status === 'running'}
+      title={title}
+      className={status === 'cancelled' ? 'text-faint' : undefined}
+    >
       {status}
     </Badge>
   );
@@ -59,7 +71,7 @@ const STEP_STATUS = {
   blocked: { variant: 'neutral', dot: false, title: 'Waiting for the steps it depends on' },
   pending: { variant: 'neutral', dot: false, title: 'Its task is queued, or waiting to retry' },
   running: { variant: 'accent', dot: true, title: 'Its request is being delivered' },
-  waiting: { variant: 'accent', dot: false, title: 'Its request succeeded; it waits for the group it named' },
+  waiting: { variant: 'accent', dot: true, title: 'Its request succeeded; it waits for the group it named' },
   succeeded: { variant: 'success', dot: false, title: undefined },
   failed: { variant: 'danger', dot: false, title: undefined },
   skipped: { variant: 'neutral', dot: false, title: 'Never ran: the run stopped first' },
@@ -68,7 +80,13 @@ const STEP_STATUS = {
 export function StepStatusBadge({ status }: { status: StepStatus }) {
   const { variant, dot, title } = STEP_STATUS[status];
   return (
-    <Badge variant={variant} dot={dot} title={title} className={status === 'skipped' ? 'text-faint' : undefined}>
+    <Badge
+      variant={variant}
+      dot={dot}
+      pulse={status === 'running' || status === 'waiting'}
+      title={title}
+      className={status === 'skipped' ? 'text-faint' : undefined}
+    >
       {status}
     </Badge>
   );

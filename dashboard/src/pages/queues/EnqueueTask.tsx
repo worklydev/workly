@@ -5,6 +5,7 @@ import { createTaskMutation } from '../../api/@tanstack/react-query.gen';
 import type { EnqueueRequest, HttpMethod, Task } from '../../api';
 import { FormGroup, FormRow, Unit } from '../../components/FormRows';
 import { errorMessage } from '../../lib/api';
+import { useToast } from '../../hooks/useToast';
 import { bodyFields, formatBody, formatHeaders, parseHeaders } from '../../lib/request';
 import { Button } from '../../primitives/button';
 import { Dialog, DialogContent, DialogTitle } from '../../primitives/dialog';
@@ -113,6 +114,7 @@ const WHEN: { value: When; label: string }[] = [
 function EnqueueForm({ queue, from, onClose }: { queue: string; from?: Task; onClose: () => void }) {
   const qc = useQueryClient();
   const navigate = useNavigate();
+  const toast = useToast();
   const [form, setForm] = useState(() => toForm(from));
   const [problem, setProblem] = useState<string>();
   const enqueue = useMutation({
@@ -120,6 +122,7 @@ function EnqueueForm({ queue, from, onClose }: { queue: string; from?: Task; onC
     onSuccess: async (task) => {
       await qc.invalidateQueries();
       onClose();
+      toast.show({ title: from ? 'Task duplicated' : 'Task enqueued', description: task.id });
       // Its page shows the delivery as it happens.
       navigate(`/tasks/${task.id}`);
     },

@@ -26,6 +26,29 @@
       translate: 300% 0;
     }
   }
+  /* Dashed edge marching forward on an active workflow step. */
+  --animate-dash: dash 0.9s linear infinite;
+  @keyframes dash {
+    from {
+      stroke-dashoffset: 12;
+    }
+    to {
+      stroke-dashoffset: 0;
+    }
+  }
+  /* Soft expanding halo for live / in-flight dots. */
+  --animate-live-ping: live-ping 2.2s cubic-bezier(0, 0, 0.2, 1) infinite;
+  @keyframes live-ping {
+    0% {
+      transform: scale(1);
+      opacity: 0.7;
+    }
+    70%,
+    100% {
+      transform: scale(2.4);
+      opacity: 0;
+    }
+  }
   --font-heading: var(--font-sans);
   --font-sans: 'Geist Variable', sans-serif;
   --font-mono: 'JetBrains Mono Variable', ui-monospace, monospace;
@@ -95,6 +118,14 @@
   }
   body {
     @apply bg-background text-sm text-foreground antialiased;
+  }
+  ::selection {
+    background-color: color-mix(in oklch, var(--primary) 22%, transparent);
+  }
+  /* Quiet, thin scrollbars so code panels and sheets stay crisp. */
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: color-mix(in oklch, var(--foreground) 14%, transparent) transparent;
   }
   .font-mono {
     font-variant-numeric: tabular-nums;

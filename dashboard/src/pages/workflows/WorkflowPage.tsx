@@ -21,6 +21,7 @@ import { Section } from '../../components/Section';
 import { WorkflowRunStatusBadge } from '../../components/states';
 import { useCursorPages } from '../../hooks/useCursorPages';
 import { PAGE_SIZE } from '../../hooks/useListPage';
+import { useToast } from '../../hooks/useToast';
 import { errorMessage, LIVE } from '../../lib/api';
 import { formatDuration, formatSeconds, formatTarget, sharedHost, shortId } from '../../lib/format';
 import { stepAsWritten, WORKFLOW_QUEUE, workflowRunPaging } from '../../lib/workflows';
@@ -109,13 +110,14 @@ function Steps({ workflow: w }: { workflow: Workflow }) {
       <details className="group">
         <summary className="cursor-pointer text-xs text-muted-foreground hover:text-foreground">Definition</summary>
         {/* As it would be written in workly.yaml, so it can be copied there. */}
-        <CodePanel className="mt-2">
-          {toYAML({
+        {(() => {
+          const yaml = toYAML({
             workflows: {
               [w.name]: { max_duration_seconds: w.max_duration_seconds, steps: w.steps.map(stepAsWritten) },
             },
-          })}
-        </CodePanel>
+          });
+          return <CodePanel className="mt-2" code={yaml} lang="yaml" copy={yaml} />;
+        })()}
       </details>
     </Section>
   );
@@ -124,27 +126,27 @@ function Steps({ workflow: w }: { workflow: Workflow }) {
 function DeleteWorkflow({ workflow }: { workflow: Workflow }) {
   const qc = useQueryClient();
   const navigate = useNavigate();
+  const toast = useToast();
   const del = useMutation({
     ...deleteWorkflowMutation(),
     onSuccess: async () => {
+      toast.show({ title: `Deleted workflow ${workflow.name}` });
       navigate('/workflows');
       await qc.invalidateQueries();
     },
+    onError: (err) => toast.error('Could not delete workflow', errorMessage(err)),
   });
   return (
-    <>
-      {del.error && <span className="text-xs text-destructive">{errorMessage(del.error)}</span>}
-      <MoreActions>
-        <ConfirmItem
-          icon={<Trash2 className="size-4" />}
-          confirmLabel="Click again to delete"
-          title="Runs are kept, and runs still going finish under the definition they started with."
-          onConfirm={() => del.mutate({ path: { workflow: workflow.name } })}
-        >
-          Delete workflow
-        </ConfirmItem>
-      </MoreActions>
-    </>
+    <MoreActions>
+      <ConfirmItem
+        icon={<Trash2 className="size-4" />}
+        confirmLabel="Click again to delete"
+        title="Runs are kept, and runs still going finish under the definition they started with."
+        onConfirm={() => del.mutate({ path: { workflow: workflow.name } })}
+      >
+        Delete workflow
+      </ConfirmItem>
+    </MoreActions>
   );
 }
 

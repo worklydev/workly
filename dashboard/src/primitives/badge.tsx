@@ -25,10 +25,11 @@ function Badge({
   className,
   variant = 'neutral',
   dot = false,
+  pulse = false,
   children,
   render,
   ...props
-}: useRender.ComponentProps<'span'> & VariantProps<typeof badgeVariants> & { dot?: boolean }) {
+}: useRender.ComponentProps<'span'> & VariantProps<typeof badgeVariants> & { dot?: boolean; pulse?: boolean }) {
   return useRender({
     defaultTagName: 'span',
     props: mergeProps<'span'>(
@@ -36,7 +37,12 @@ function Badge({
         className: cn(badgeVariants({ variant }), className),
         children: (
           <>
-            {dot && <span className="size-1.5 rounded-full bg-current" />}
+            {dot && (
+              <span className="relative flex size-1.5 shrink-0">
+                {pulse && <span className="absolute inset-0 rounded-full bg-current motion-safe:animate-live-ping" />}
+                <span className="relative size-1.5 rounded-full bg-current" />
+              </span>
+            )}
             {children}
           </>
         ),

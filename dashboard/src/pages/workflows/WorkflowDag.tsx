@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Link } from 'react-router';
 import { cn } from 'cn';
 import type { StepStatus } from '../../api';
@@ -52,12 +52,44 @@ export function WorkflowDag({ nodes }: { nodes: DagNode[] }) {
 type Via = { via: string };
 const viaKey = (from: string, to: string, column: number) => `${from}>${to}@${column}`;
 
+/** All upstream ancestors and downstream descendants of a step, including itself. */
+function lineage(nodes: DagNode[], target: string): Set<string> {
+  const parents = new Map<string, string[]>();
+  const children = new Map<string, string[]>();
+  for (const n of nodes) {
+    parents.set(n.name, n.depends_on ?? []);
+    for (const dep of n.depends_on ?? []) {
+      const list = children.get(dep) ?? [];
+      list.push(n.name);
+      children.set(dep, list);
+    }
+  }
+  const seen = new Set<string>([target]);
+  const walk = (adj: Map<string, string[]>) => {
+    const queue = [target];
+    while (queue.length > 0) {
+      const cur = queue.shift()!;
+      for (const next of adj.get(cur) ?? []) {
+        if (!seen.has(next)) {
+          seen.add(next);
+          queue.push(next);
+        }
+      }
+    }
+  };
+  walk(parents);
+  walk(children);
+  return seen;
+}
+
 function DagColumns({ nodes }: { nodes: DagNode[] }) {
   const inner = useRef<HTMLDivElement>(null);
   const cards = useRef(new Map<string, HTMLElement>());
   const [edges, setEdges] = useState<Edge[]>([]);
   const [size, setSize] = useState({ w: 0, h: 0 });
+  const [hovered, setHovered] = useState<string>();
   const status = new Map(nodes.map((n) => [n.name, n.status]));
+  const related = useMemo(() => (hovered ? lineage(nodes, hovered) : undefined), [nodes, hovered]);
   // The edges' shape depends only on names and dependencies; statuses only recolor them.
   const shape = nodes.map((n) => `${n.name}<${(n.depends_on ?? []).join(',')}`).join(';');
 
@@ -123,15 +155,33 @@ function DagColumns({ nodes }: { nodes: DagNode[] }) {
       <div ref={inner} className="relative flex w-max items-stretch gap-12">
         <svg aria-hidden className="pointer-events-none absolute inset-0" width={size.w} height={size.h}>
           {edges.map((e) => {
-            const done = status.get(e.from) === 'succeeded';
+            const fromStatus = status.get(e.from);
+            const toStatus = status.get(e.to);
+            const done = fromStatus === 'succeeded';
+            const flowing = done && (toStatus === 'running' || toStatus === 'waiting');
+            const onPath = related ? related.has(e.from) && related.has(e.to) : false;
+            const dimmed = related !== undefined && !onPath;
             return (
               <path
                 key={`${e.from}>${e.to}`}
                 d={e.d}
                 fill="none"
-                strokeWidth={1.25}
-                strokeDasharray={done || status.get(e.from) === undefined ? undefined : '3 3'}
-                className={done ? 'stroke-success/60' : 'stroke-muted-foreground/40'}
+                strokeWidth={onPath ? 1.85 : flowing ? 1.6 : 1.25}
+                strokeDasharray={flowing ? '6 6' : done || fromStatus === undefined ? undefined : '3 3'}
+                className={cn(
+                  'transition-[opacity,stroke] duration-150',
+                  dimmed
+                    ? 'stroke-muted-foreground/20 opacity-30'
+                    : flowing
+                      ? 'stroke-primary/80 motion-safe:animate-dash'
+                      : onPath
+                        ? done
+                          ? 'stroke-success'
+                          : 'stroke-primary'
+                        : done
+                          ? 'stroke-success/65'
+                          : 'stroke-muted-foreground/40',
+                )}
               />
             );
           })}
@@ -142,7 +192,14 @@ function DagColumns({ nodes }: { nodes: DagNode[] }) {
               'via' in n ? (
                 <div key={n.via} ref={register(n.via)} aria-hidden className="h-3 w-56" />
               ) : (
-                <StepCard key={n.name} node={n} cardRef={register(n.name)} />
+                <StepCard
+                  key={n.name}
+                  node={n}
+                  cardRef={register(n.name)}
+                  dimmed={related !== undefined && !related.has(n.name)}
+                  highlighted={related !== undefined && related.has(n.name) && hovered !== n.name}
+                  onHover={(on) => setHovered(on ? n.name : undefined)}
+                />
               ),
             )}
           </div>
@@ -156,11 +213,17 @@ function StepCard({
   node: n,
   after,
   cardRef,
+  dimmed = false,
+  highlighted = false,
+  onHover,
 }: {
   node: DagNode;
   /** In the phone list, which steps it follows. */
   after?: string[];
   cardRef?: (el: HTMLElement | null) => void;
+  dimmed?: boolean;
+  highlighted?: boolean;
+  onHover?: (hovered: boolean) => void;
 }) {
   const body = (
     <>
@@ -178,19 +241,30 @@ function StepCard({
     </>
   );
   const className = cn(
-    'flex w-full flex-col gap-1.5 rounded-md border bg-card px-3 py-2 sm:w-56',
+    'flex w-full flex-col gap-1.5 rounded-lg border bg-card px-3 py-2.5 transition-[opacity,background-color,border-color] duration-150 sm:w-56',
     (n.status && BORDER[n.status]) ?? 'border-border',
-    n.status === 'skipped' && 'opacity-60',
+    highlighted && 'border-input bg-muted/60',
+    n.status === 'skipped' && !dimmed && 'opacity-60',
+    dimmed && 'opacity-30',
   );
+  const hoverProps = onHover
+    ? {
+        onMouseEnter: () => onHover(true),
+        onMouseLeave: () => onHover(false),
+        onFocus: () => onHover(true),
+        onBlur: () => onHover(false),
+      }
+    : undefined;
   if (n.to) {
     return (
       <Link
         ref={cardRef}
         to={n.to}
         state={n.state}
+        {...hoverProps}
         className={cn(
           className,
-          'transition-colors outline-none hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring/40',
+          'outline-none hover:border-input hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring/40',
         )}
       >
         {body}
@@ -198,7 +272,7 @@ function StepCard({
     );
   }
   return (
-    <div ref={cardRef} className={className}>
+    <div ref={cardRef} {...hoverProps} className={className}>
       {body}
     </div>
   );

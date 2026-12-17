@@ -1,6 +1,8 @@
+import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { RotateCcw, XCircle } from 'lucide-react';
+import { GitFork, GanttChart, RotateCcw, XCircle } from 'lucide-react';
 import { Link, useParams } from 'react-router';
+import { cn } from 'cn';
 import {
   cancelWorkflowRunMutation,
   getGroupOptions,
@@ -19,6 +21,7 @@ import { RelativeTime } from '../../components/RelativeTime';
 import { Section } from '../../components/Section';
 import { StatusCode, StepStatusBadge, WorkflowRunStatusBadge } from '../../components/states';
 import { useNow } from '../../hooks/useNow';
+import { useToast } from '../../hooks/useToast';
 import { errorMessage, LIVE } from '../../lib/api';
 import { useFromHere } from '../../lib/from';
 import { formatDuration, shortId } from '../../lib/format';
@@ -27,9 +30,11 @@ import { Button } from '../../primitives/button';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '../../primitives/table';
 import { GroupProgress } from '../groups/GroupProgress';
 import { WorkflowDag } from './WorkflowDag';
+import { WorkflowTimeline } from './WorkflowTimeline';
 
 export function WorkflowRunPage() {
   const id = useParams().id!;
+  const [view, setView] = useState<'dag' | 'timeline'>('dag');
   const { data: run, error, isPending } = useQuery({ ...getWorkflowRunOptions({ path: { id } }), ...LIVE });
   const from = useFromHere();
   const now = useNow(5_000);
@@ -121,18 +126,50 @@ export function WorkflowRunPage() {
           {run.error}
         </Notice>
       )}
-      <Section title="Steps">
-        <WorkflowDag
-          nodes={run.steps.map((s) => ({
-            name: s.name,
-            depends_on: s.depends_on,
-            status: s.status,
-            detail: stepDetail(s, now),
-            meta: stepDuration(s),
-            to: s.task_id ? `/tasks/${s.task_id}` : undefined,
-            state: from,
-          }))}
-        />
+      <Section
+        title="Steps"
+        actions={
+          <div className="inline-flex items-center rounded-md border border-border bg-card p-0.5 text-xs">
+            <button
+              type="button"
+              onClick={() => setView('dag')}
+              className={cn(
+                'inline-flex h-6 cursor-pointer items-center gap-1.5 rounded-sm px-2 transition-colors',
+                view === 'dag' ? 'bg-muted text-foreground' : 'text-muted-foreground hover:text-foreground',
+              )}
+            >
+              <GitFork className="size-3" />
+              DAG
+            </button>
+            <button
+              type="button"
+              onClick={() => setView('timeline')}
+              className={cn(
+                'inline-flex h-6 cursor-pointer items-center gap-1.5 rounded-sm px-2 transition-colors',
+                view === 'timeline' ? 'bg-muted text-foreground' : 'text-muted-foreground hover:text-foreground',
+              )}
+            >
+              <GanttChart className="size-3" />
+              Timeline
+            </button>
+          </div>
+        }
+      >
+        {view === 'dag' ? (
+          <WorkflowDag
+            nodes={run.steps.map((s) => ({
+              name: s.name,
+              depends_on: s.depends_on,
+              status: s.status,
+              detail: stepDetail(s, now),
+              meta: stepDuration(s),
+              to: s.task_id ? `/tasks/${s.task_id}` : undefined,
+              state: from,
+            }))}
+          />
+        ) : (
+          <WorkflowTimeline run={run} now={now} />
+        )}
       </Section>
       {waiting.length > 0 && (
         <Section title="Waiting for">
@@ -146,7 +183,7 @@ export function WorkflowRunPage() {
       <StepTable run={run} now={now} />
       {run.input !== undefined && (
         <Section title="Input">
-          <CodePanel>{JSON.stringify(run.input, null, 2)}</CodePanel>
+          <CodePanel code={JSON.stringify(run.input, null, 2)} lang="json" copy={JSON.stringify(run.input, null, 2)} />
         </Section>
       )}
     </>
@@ -244,45 +281,52 @@ function StepTable({ run, now }: { run: WorkflowRun; now: number }) {
  */
 function RetryRun({ run }: { run: WorkflowRun }) {
   const qc = useQueryClient();
-  const retry = useMutation({ ...retryWorkflowRunMutation(), onSuccess: () => qc.invalidateQueries() });
+  const toast = useToast();
+  const retry = useMutation({
+    ...retryWorkflowRunMutation(),
+    onSuccess: () => {
+      qc.invalidateQueries();
+      toast.show({ title: 'Retried workflow run', description: run.id });
+    },
+    onError: (err) => toast.error('Could not retry run', errorMessage(err)),
+  });
   if (run.status !== 'failed' && run.status !== 'cancelled') return null;
   return (
-    <>
-      {retry.error && <span className="text-xs text-destructive">{errorMessage(retry.error)}</span>}
-      <Button
-        variant={run.status === 'failed' ? 'default' : 'secondary'}
-        onClick={() => retry.mutate({ path: { id: run.id } })}
-        disabled={retry.isPending}
-        title="Run the failed and skipped steps again, under the definition this run started with. Steps that succeeded stay."
-      >
-        <RotateCcw />
-        Retry run
-      </Button>
-    </>
+    <Button
+      variant={run.status === 'failed' ? 'default' : 'secondary'}
+      onClick={() => retry.mutate({ path: { id: run.id } })}
+      disabled={retry.isPending}
+      title="Run the failed and skipped steps again, under the definition this run started with. Steps that succeeded stay."
+    >
+      <RotateCcw />
+      Retry run
+    </Button>
   );
 }
 
 function CancelRun({ run }: { run: WorkflowRun }) {
   const qc = useQueryClient();
+  const toast = useToast();
   const cancel = useMutation({
     ...cancelWorkflowRunMutation(),
-    onSuccess: () => qc.invalidateQueries(),
+    onSuccess: () => {
+      qc.invalidateQueries();
+      toast.show({ title: 'Cancelled workflow run', description: run.id });
+    },
+    onError: (err) => toast.error('Could not cancel run', errorMessage(err)),
   });
   const reason = run.status === 'running' ? undefined : `Already ${run.status}.`;
   return (
-    <>
-      {cancel.error && <span className="text-xs text-destructive">{errorMessage(cancel.error)}</span>}
-      <MoreActions>
-        <ConfirmItem
-          icon={<XCircle className="size-4" />}
-          confirmLabel="Click again to cancel the run"
-          disabledReason={reason}
-          title="Steps not yet started are skipped. Requests in flight finish."
-          onConfirm={() => cancel.mutate({ path: { id: run.id } })}
-        >
-          Cancel run
-        </ConfirmItem>
-      </MoreActions>
-    </>
+    <MoreActions>
+      <ConfirmItem
+        icon={<XCircle className="size-4" />}
+        confirmLabel="Click again to cancel the run"
+        disabledReason={reason}
+        title="Steps not yet started are skipped. Requests in flight finish."
+        onConfirm={() => cancel.mutate({ path: { id: run.id } })}
+      >
+        Cancel run
+      </ConfirmItem>
+    </MoreActions>
   );
 }
