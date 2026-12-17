@@ -1,13 +1,14 @@
 import { useRef, useState } from 'react';
 import { ChevronDown, ChevronUp, RotateCcw } from 'lucide-react';
 import type { Attempt, RunState, Task } from '../../api';
-import { CodePanel } from '../../components/CodePanel';
+import { HttpPanel } from '../../components/HttpPanel';
 import { ListPager } from '../../components/ListControls';
 import { usePage } from '../../hooks/usePage';
 import { Properties, Property } from '../../components/Properties';
 import { RelativeTime } from '../../components/RelativeTime';
 import { OutcomeBadge, StatusCode } from '../../components/states';
-import { formatDate, formatDuration, prettyBody } from '../../lib/format';
+import { AttemptTimeline } from './AttemptTimeline';
+import { formatDate, formatDuration } from '../../lib/format';
 import { Badge } from '../../primitives/badge';
 import { Button } from '../../primitives/button';
 import { Dialog, DialogContent, DialogTitle } from '../../primitives/dialog';
@@ -43,7 +44,8 @@ export function AttemptTable({ task, attempts }: { task: AttemptOwner; attempts:
   const openIndex = newestFirst.findIndex((a) => a.id === openId);
 
   return (
-    <>
+    <div className="flex flex-col gap-3">
+      {attempts.length > 0 && <AttemptTimeline task={task} attempts={attempts} onSelect={setOpenId} />}
       <Table>
         <TableHeader>
           <TableRow>
@@ -77,7 +79,7 @@ export function AttemptTable({ task, attempts }: { task: AttemptOwner; attempts:
           />
         )}
       </Dialog>
-    </>
+    </div>
   );
 }
 
@@ -184,10 +186,7 @@ function AttemptDialog({
   older?: Attempt;
   onSelect: (a: Attempt) => void;
 }) {
-  const headers = Object.entries(a.response_headers)
-    .map(([k, v]) => `${k}: ${v}`)
-    .join('\n');
-  const hasResponse = a.response_body !== undefined || headers !== '';
+  const hasResponse = a.response_body !== undefined || Object.keys(a.response_headers).length > 0;
   // Focus the dialog itself, not its first button, so the arrow keys work
   // without a focus ring on "Newer".
   const popup = useRef<HTMLDivElement>(null);
@@ -229,11 +228,7 @@ function AttemptDialog({
       <section className="flex flex-col gap-2">
         <h3 className="text-xs text-muted-foreground">Response</h3>
         {hasResponse ? (
-          <CodePanel>
-            {headers}
-            {headers && a.response_body ? '\n\n' : ''}
-            {a.response_body && prettyBody(a.response_body)}
-          </CodePanel>
+          <HttpPanel headers={a.response_headers} body={a.response_body} emptyLabel="Empty response." />
         ) : (
           <p className="text-muted-foreground">No response was received.</p>
         )}

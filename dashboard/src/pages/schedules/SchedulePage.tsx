@@ -13,6 +13,7 @@ import {
 } from '../../api/@tanstack/react-query.gen';
 import type { ListRunsData, RunState, Schedule } from '../../api';
 import { CodePanel } from '../../components/CodePanel';
+import { HttpPanel } from '../../components/HttpPanel';
 import { ConfirmItem, MoreActions } from '../../components/MoreActions';
 import { LastResult } from '../../components/LastResult';
 import { TaskStateBadge } from '../../components/states';
@@ -24,7 +25,7 @@ import { Section } from '../../components/Section';
 import { StatCard, StatStrip } from '../../components/StatCard';
 import { errorMessage, LIVE } from '../../lib/api';
 import { describeCron } from '../../lib/cron';
-import { formatDate, formatSeconds, prettyBody } from '../../lib/format';
+import { formatDate, formatSeconds } from '../../lib/format';
 import { useFromHere } from '../../lib/from';
 import { formatRunsPerMonth, useRunsPerMonth } from '../../hooks/useRunsPerMonth';
 import { Badge } from '../../primitives/badge';
@@ -168,10 +169,24 @@ function Overview({ schedule }: { schedule: Schedule }) {
 
 function ScheduleActions({ schedule }: { schedule: Schedule }) {
   const qc = useQueryClient();
-  const onSuccess = () => qc.invalidateQueries();
-  const pause = useMutation({ ...pauseScheduleMutation(), onSuccess });
-  const resume = useMutation({ ...resumeScheduleMutation(), onSuccess });
   const toast = useToast();
+  const onSuccess = () => qc.invalidateQueries();
+  const pause = useMutation({
+    ...pauseScheduleMutation(),
+    onSuccess: () => {
+      toast.show({ title: `Paused ${schedule.name}` });
+      return onSuccess();
+    },
+    onError: (err) => toast.error('Could not pause schedule', errorMessage(err)),
+  });
+  const resume = useMutation({
+    ...resumeScheduleMutation(),
+    onSuccess: () => {
+      toast.show({ title: `Resumed ${schedule.name}` });
+      return onSuccess();
+    },
+    onError: (err) => toast.error('Could not resume schedule', errorMessage(err)),
+  });
   const from = useFromHere();
   const trigger = useMutation({
     ...triggerScheduleMutation(),
@@ -192,18 +207,18 @@ function ScheduleActions({ schedule }: { schedule: Schedule }) {
   const remove = useMutation({
     ...deleteScheduleMutation(),
     onSuccess: () => {
+      toast.show({ title: `Deleted ${schedule.name}` });
       // Leave first, so the page doesn't refetch a schedule that's gone.
       navigate('/schedules', { replace: true });
       return qc.invalidateQueries();
     },
+    onError: (err) => toast.error('Could not delete schedule', errorMessage(err)),
   });
   const path = { path: { schedule: schedule.name } };
-  const error = pause.error ?? resume.error ?? remove.error;
   const [editing, setEditing] = useState(false);
 
   return (
     <>
-      {error && <span className="text-xs text-destructive">{errorMessage(error)}</span>}
       <Button variant="ghost" size="sm" onClick={() => setEditing(true)}>
         <Pencil />
         Edit
@@ -274,23 +289,9 @@ function Upcoming({ schedule }: { schedule: Schedule }) {
 
 function Request({ schedule: s }: { schedule: Schedule }) {
   if (s.workflow) return <StartsWorkflow schedule={s} workflow={s.workflow} />;
-  const body = s.payload !== undefined ? JSON.stringify(s.payload, null, 2) : s.body && prettyBody(s.body);
-  const headers = Object.entries(s.headers)
-    .map(([k, v]) => `${k}: ${v}`)
-    .join('\n');
   return (
     <Section title="Request">
-      <CodePanel
-        title={
-          <span className="min-w-0 truncate font-mono" title={s.url}>
-            {s.method} {s.url}
-          </span>
-        }
-      >
-        {headers}
-        {headers && body ? '\n\n' : ''}
-        {body || (headers ? '' : <span className="text-faint">No headers or body</span>)}
-      </CodePanel>
+      <HttpPanel method={s.method} url={s.url} headers={s.headers} payload={s.payload} body={s.body} />
       <p className="text-xs text-faint">
         Each run also gets Workly-Run-Id, Workly-Schedule, Workly-Scheduled-For and a signature.
       </p>
@@ -336,6 +337,7 @@ function Runs({ schedule, callback }: { schedule: string; callback: boolean }) {
 
 /** A schedule that starts a workflow run instead of calling a URL. */
 function StartsWorkflow({ schedule: s, workflow }: { schedule: Schedule; workflow: string }) {
+  const input = s.payload !== undefined ? JSON.stringify(s.payload, null, 2) : undefined;
   return (
     <Section title="Starts">
       <CodePanel
@@ -348,12 +350,13 @@ function StartsWorkflow({ schedule: s, workflow }: { schedule: Schedule; workflo
             >
               {workflow}
             </Link>
-            {s.payload !== undefined && ', with this input'}
+            {input !== undefined && ', with this input'}
           </span>
         }
-      >
-        {s.payload !== undefined ? JSON.stringify(s.payload, null, 2) : undefined}
-      </CodePanel>
+        code={input}
+        lang={input !== undefined ? 'json' : undefined}
+        copy={input}
+      />
       <p className="text-xs text-faint">
         A run succeeds once the workflow run has started; how the workflow went is on the workflow run's page.
       </p>

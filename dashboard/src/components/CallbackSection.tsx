@@ -7,7 +7,7 @@ import { useNow } from '../hooks/useNow';
 import { LIVE } from '../lib/api';
 import { useFromHere } from '../lib/from';
 import { displayState } from '../lib/states';
-import { CodePanel } from './CodePanel';
+import { HttpPanel } from './HttpPanel';
 import { Section } from './Section';
 import { TaskStateBadge } from './states';
 
@@ -31,22 +31,10 @@ export function CallbackSection({
   waiting: string;
   note: ReactNode;
 }) {
-  const headers = Object.entries(callback.headers ?? {})
-    .map(([k, v]) => `${k}: ${v}`)
-    .join('\n');
   return (
     <Section title="Callback">
       <CallbackStatus id={taskId} waiting={waiting} />
-      <CodePanel
-        title={
-          <span className="min-w-0 truncate font-mono" title={callback.url}>
-            POST {callback.url}
-          </span>
-        }
-      >
-        {headers && `${headers}\n\n`}
-        {JSON.stringify(body, null, 2)}
-      </CodePanel>
+      <HttpPanel method="POST" url={callback.url} headers={callback.headers} payload={body} />
       <p className="text-xs text-faint">{note}</p>
     </Section>
   );

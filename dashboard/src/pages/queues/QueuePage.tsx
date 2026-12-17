@@ -29,6 +29,7 @@ import { InlineFields } from '../../components/InlineFields';
 import { Notice } from '../../components/Notice';
 import { QueuePausedBadge } from '../../components/QueuePausedBadge';
 import { useNow } from '../../hooks/useNow';
+import { useToast } from '../../hooks/useToast';
 import { PageHeader } from '../../components/PageHeader';
 import { ErrorText, Muted } from '../../components/QueryState';
 import { RelativeTime } from '../../components/RelativeTime';
@@ -192,35 +193,66 @@ function formatDays(seconds: number): string {
 
 function QueueActions({ queue }: { queue: Queue }) {
   const qc = useQueryClient();
-  const onSuccess = () => qc.invalidateQueries();
-  const pause = useMutation({ ...pauseQueueMutation(), onSuccess });
-  const resume = useMutation({ ...resumeQueueMutation(), onSuccess });
-  const cancelPending = useMutation({ ...cancelPendingTasksMutation(), onSuccess });
-  const retryFailed = useMutation({ ...retryFailedTasksMutation(), onSuccess });
+  const toast = useToast();
+  const pause = useMutation({
+    ...pauseQueueMutation(),
+    onSuccess: () => {
+      qc.invalidateQueries();
+      toast.show({ title: `Paused ${queue.name}`, description: 'Pending tasks wait until the queue is resumed.' });
+    },
+    onError: (err) => toast.error('Could not pause queue', errorMessage(err)),
+  });
+  const resume = useMutation({
+    ...resumeQueueMutation(),
+    onSuccess: () => {
+      qc.invalidateQueries();
+      toast.show({ title: `Resumed ${queue.name}` });
+    },
+    onError: (err) => toast.error('Could not resume queue', errorMessage(err)),
+  });
+  const cancelPending = useMutation({
+    ...cancelPendingTasksMutation(),
+    onSuccess: (res) => {
+      qc.invalidateQueries();
+      toast.show({
+        title: `Cancelled ${formatCount(res.cancelled)} pending ${res.cancelled === 1 ? 'task' : 'tasks'}`,
+        description: queue.name,
+      });
+    },
+    onError: (err) => toast.error('Could not cancel pending tasks', errorMessage(err)),
+  });
+  const retryFailed = useMutation({
+    ...retryFailedTasksMutation(),
+    onSuccess: (res) => {
+      qc.invalidateQueries();
+      toast.show({
+        title:
+          res.retried === 0
+            ? 'No failed tasks to retry'
+            : `Retrying ${formatCount(res.retried)} failed ${res.retried === 1 ? 'task' : 'tasks'}`,
+        description: queue.name,
+      });
+    },
+    onError: (err) => toast.error('Could not retry failed tasks', errorMessage(err)),
+  });
   const navigate = useNavigate();
   const [enqueueing, setEnqueueing] = useState(false);
   const [editing, setEditing] = useState(false);
   const remove = useMutation({
     ...deleteQueueMutation(),
     onSuccess: async () => {
+      toast.show({ title: `Deleted ${queue.name}` });
       navigate('/queues');
       await qc.invalidateQueries();
     },
+    onError: (err) => toast.error('Could not delete queue', errorMessage(err)),
   });
   const path = { path: { queue: queue.name } };
   const pending = (queue.stats?.due ?? 0) + (queue.stats?.scheduled ?? 0);
   const failed = queue.stats?.failed ?? 0;
-  const error = pause.error ?? resume.error ?? cancelPending.error ?? retryFailed.error ?? remove.error;
-  const retried = retryFailed.data?.retried;
 
   return (
     <>
-      {error && <span className="text-xs text-destructive">{errorMessage(error)}</span>}
-      {retried !== undefined && (
-        <span className="text-xs text-muted-foreground">
-          {retried === 0 ? 'No failed tasks' : `Retrying ${formatCount(retried)} failed`}
-        </span>
-      )}
       <Button variant="ghost" size="sm" onClick={() => setEditing(true)}>
         <Pencil />
         Edit

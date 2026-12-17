@@ -58,11 +58,14 @@ export function StatCard({ label, value, detail, tone, to, title, className }: P
   );
   const hover = to && 'transition-colors hover:bg-muted dark:hover:bg-muted';
   const card = strip ? (
-    <div className={cn('flex h-full flex-col gap-1 bg-surface px-4 py-3', hover, !to && className)} title={title}>
+    <div
+      className={cn('flex h-full min-w-0 flex-col gap-1 bg-surface px-3 py-3 sm:px-4', hover, !to && className)}
+      title={title}
+    >
       {body}
     </div>
   ) : (
-    <Card className={cn('h-full gap-1 py-3', hover, !to && className)} title={title}>
+    <Card className={cn('h-full min-w-0 gap-1 py-3', hover, !to && className)} title={title}>
       {body}
     </Card>
   );

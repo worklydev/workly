@@ -20,6 +20,7 @@ import { StatCard, StatStrip } from '../../components/StatCard';
 import { GroupStatusBadge } from '../../components/states';
 import { TaskTable } from '../../components/TaskTable';
 import { PAGE_SIZE } from '../../hooks/useListPage';
+import { useToast } from '../../hooks/useToast';
 import { errorMessage, LIVE } from '../../lib/api';
 import { groupFinished } from '../../lib/groups';
 import { queueHeld } from '../../lib/queues';
@@ -108,14 +109,18 @@ function Notice({ group: g }: { group: Group }) {
 
 function CloseGroup({ group }: { group: Group }) {
   const qc = useQueryClient();
+  const toast = useToast();
   const close = useMutation({
     ...closeGroupMutation(),
-    onSuccess: () => qc.invalidateQueries(),
+    onSuccess: () => {
+      qc.invalidateQueries();
+      toast.show({ title: 'Group closed', description: group.name ?? group.id });
+    },
+    onError: (err) => toast.error('Could not close group', errorMessage(err)),
   });
   const reason = group.status === 'open' ? undefined : 'Already closed: it accepts no more tasks.';
   return (
     <>
-      {close.error && <span className="text-xs text-destructive">{errorMessage(close.error)}</span>}
       <DisabledReason reason={reason}>
         <Button
           title={reason ? undefined : 'Stop accepting tasks, so the group completes once its tasks have finished.'}

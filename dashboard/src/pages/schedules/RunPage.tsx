@@ -10,7 +10,7 @@ import {
   retryRunMutation,
 } from '../../api/@tanstack/react-query.gen';
 import type { Run, Schedule } from '../../api';
-import { CodePanel } from '../../components/CodePanel';
+import { HttpPanel } from '../../components/HttpPanel';
 import { ConfirmButton } from '../../components/ConfirmButton';
 import { CopyButton } from '../../components/CopyButton';
 import { DisabledReason } from '../../components/DisabledReason';
@@ -25,9 +25,10 @@ import { Section } from '../../components/Section';
 import { StatCard, StatStrip } from '../../components/StatCard';
 import { StatusCode, TaskStateBadge } from '../../components/states';
 import { useNow } from '../../hooks/useNow';
+import { useToast } from '../../hooks/useToast';
 import { errorMessage, LIVE } from '../../lib/api';
 import { toCurl } from '../../lib/curl';
-import { formatDate, prettyBody } from '../../lib/format';
+import { formatDate } from '../../lib/format';
 import { displayState } from '../../lib/states';
 import { Button } from '../../primitives/button';
 import { AttemptTable } from '../tasks/AttemptTable';
@@ -151,16 +152,28 @@ function None() {
 
 function RunActions({ run }: { run: Run }) {
   const qc = useQueryClient();
-  const onSuccess = () => qc.invalidateQueries();
-  const cancel = useMutation({ ...cancelRunMutation(), onSuccess });
-  const retry = useMutation({ ...retryRunMutation(), onSuccess });
+  const toast = useToast();
+  const cancel = useMutation({
+    ...cancelRunMutation(),
+    onSuccess: () => {
+      qc.invalidateQueries();
+      toast.show({ title: 'Run cancelled', description: run.id });
+    },
+    onError: (err) => toast.error('Could not cancel run', errorMessage(err)),
+  });
+  const retry = useMutation({
+    ...retryRunMutation(),
+    onSuccess: () => {
+      qc.invalidateQueries();
+      toast.show({ title: finished ? 'Run queued for retry' : 'Run scheduled now', description: run.id });
+    },
+    onError: (err) => toast.error('Could not retry run', errorMessage(err)),
+  });
   const path = { path: { id: run.id } };
-  const error = cancel.error ?? retry.error;
   const finished = runFinished(run);
 
   return (
     <>
-      {error && <span className="text-xs text-destructive">{errorMessage(error)}</span>}
       <DisabledReason reason={run.state === 'running' ? 'An attempt is in flight; retry once it finishes.' : undefined}>
         <Button
           variant={run.state === 'failed' ? 'default' : 'secondary'}
@@ -246,10 +259,6 @@ function whyFailed(run: Run, schedule: Schedule): React.ReactNode {
 
 function Request({ run }: { run: Run }) {
   const qc = useQueryClient();
-  const body = run.payload !== undefined ? JSON.stringify(run.payload, null, 2) : run.body && prettyBody(run.body);
-  const headers = Object.entries(run.headers)
-    .map(([k, v]) => `${k}: ${v}`)
-    .join('\n');
   // Fetched on click, so the signature is fresh.
   const curl = async () =>
     toCurl(
@@ -270,17 +279,7 @@ function Request({ run }: { run: Run }) {
         />
       }
     >
-      <CodePanel
-        title={
-          <span className="min-w-0 truncate font-mono" title={run.url}>
-            {run.method} {run.url}
-          </span>
-        }
-      >
-        {headers}
-        {headers && body ? '\n\n' : ''}
-        {body || (headers ? '' : <span className="text-faint">No headers or body</span>)}
-      </CodePanel>
+      <HttpPanel method={run.method} url={run.url} headers={run.headers} payload={run.payload} body={run.body} />
       <p className="text-xs text-faint">As the schedule had it when this run was created.</p>
     </Section>
   );

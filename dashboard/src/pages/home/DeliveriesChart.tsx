@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { cn } from 'cn';
 import type { Activity } from '../../api';
-import { ChartAxis, ChartEmpty, ChartFrame, ChartSkeleton } from '../../components/Chart';
+import { ChartAxis, ChartEmpty, ChartFrame, ChartSkeleton, ChartTooltip } from '../../components/Chart';
 import { ErrorText } from '../../components/QueryState';
 import { useSetting } from '../../context';
 import { useActivity } from '../../hooks/useActivity';
@@ -45,14 +45,12 @@ export function DeliveriesChart({ fresh = false }: { fresh?: boolean }) {
         <ErrorText error={error} />
       ) : !data ? (
         <>
-          <div className="h-5" />
           <ChartSkeleton bars={BARS[range]} />
           <ChartAxis ticks={['', '', '']} />
           <div className="h-4" />
         </>
       ) : total === 0 ? (
         <>
-          <div className="h-5" />
           <ChartEmpty
             bars={data.buckets.length}
             title={fresh ? 'No deliveries yet' : `No tasks finished in the last ${range}`}
@@ -72,19 +70,37 @@ export function DeliveriesChart({ fresh = false }: { fresh?: boolean }) {
         </>
       ) : (
         <>
-          <Detail data={data} index={hovered} />
-          <ChartFrame scale={scale} onMouseLeave={() => setHovered(undefined)}>
+          <ChartFrame
+            scale={scale}
+            onMouseLeave={() => setHovered(undefined)}
+            tooltip={
+              hovered !== undefined && (
+                <ChartTooltip index={hovered} total={data.buckets.length}>
+                  <BucketTooltip data={data} index={hovered} />
+                </ChartTooltip>
+              )
+            }
+          >
             {data.buckets.map((b, i) => {
               const n = b.succeeded + b.failed;
+              const active = hovered === i;
+              const dimmed = hovered !== undefined && !active;
               return (
                 <div
                   key={b.start}
-                  className={cn('flex h-full flex-1 flex-col-reverse rounded-xs', hovered === i && 'bg-muted')}
+                  className={cn(
+                    'flex h-full flex-1 flex-col-reverse rounded-xs transition-colors duration-100',
+                    active && 'bg-foreground/5',
+                  )}
                   onMouseEnter={() => setHovered(i)}
                 >
                   {/* An empty slot keeps a stub, so a quiet range still reads as a timeline. */}
                   <div
-                    className={cn('flex w-full flex-col-reverse overflow-hidden rounded-t-xs', n === 0 && 'bg-muted')}
+                    className={cn(
+                      'flex w-full flex-col-reverse overflow-hidden rounded-t-xs transition-[height,opacity] duration-200 ease-out',
+                      n === 0 && 'bg-muted',
+                      dimmed && 'opacity-60',
+                    )}
                     style={{ height: n === 0 ? 2 : `${(n / scale) * 100}%` }}
                   >
                     {b.succeeded > 0 && <div className={SUCCEEDED} style={{ height: `${(b.succeeded / n) * 100}%` }} />}
@@ -121,17 +137,36 @@ function Legend({ color, label, n, tone }: { color: string; label: string; n: nu
   );
 }
 
-/** The hovered bar's time and counts. */
-function Detail({ data, index }: { data: Activity; index?: number }) {
-  if (index === undefined) return <div className="h-5" />;
+/** Floating tooltip content for a hovered delivery bucket. */
+function BucketTooltip({ data, index }: { data: Activity; index: number }) {
   const b = data.buckets[index];
   const end = new Date(Date.parse(b.start) + data.bucket_seconds * 1000);
+  const created = sum(b.counts);
   return (
-    <div className="flex h-5 flex-wrap items-center gap-x-3 font-mono text-xs tabular-nums">
-      <span className="text-muted-foreground">{span(new Date(b.start), end, data.range)}</span>
-      <span className="text-faint">{formatCount(b.succeeded)} succeeded</span>
-      <span className={b.failed > 0 ? 'text-destructive' : 'text-faint'}>{formatCount(b.failed)} failed</span>
-      <span className="text-faint">{formatCount(sum(b.counts))} created</span>
+    <div className="flex min-w-44 flex-col gap-1.5 whitespace-nowrap">
+      <div className="border-b border-border pb-1 font-mono text-[11px] text-muted-foreground">
+        {span(new Date(b.start), end, data.range)}
+      </div>
+      <div className="flex items-center justify-between gap-4">
+        <span className="flex items-center gap-1.5 text-muted-foreground">
+          <span className={cn('size-2 rounded-xs', SUCCEEDED)} />
+          Succeeded
+        </span>
+        <span className="font-mono tabular-nums">{formatCount(b.succeeded)}</span>
+      </div>
+      <div className="flex items-center justify-between gap-4">
+        <span className="flex items-center gap-1.5 text-muted-foreground">
+          <span className={cn('size-2 rounded-xs', FAILED)} />
+          Failed
+        </span>
+        <span className={cn('font-mono tabular-nums', b.failed > 0 && 'text-destructive')}>
+          {formatCount(b.failed)}
+        </span>
+      </div>
+      <div className="flex items-center justify-between gap-4 border-t border-border pt-1 text-faint">
+        <span>Created</span>
+        <span className="font-mono tabular-nums">{formatCount(created)}</span>
+      </div>
     </div>
   );
 }

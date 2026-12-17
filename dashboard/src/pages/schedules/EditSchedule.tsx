@@ -6,6 +6,7 @@ import { listWorkflowsOptions, putScheduleMutation } from '../../api/@tanstack/r
 import type { HttpMethod, MissedPolicy, OverlapPolicy, Schedule, ScheduleConfig } from '../../api';
 import { FormGroup, FormRow, Unit } from '../../components/FormRows';
 import { errorMessage } from '../../lib/api';
+import { useToast } from '../../hooks/useToast';
 import { RETRY_4XX } from '../../lib/policy';
 import { describeCron } from '../../lib/cron';
 import { CronPreview } from './CronPreview';
@@ -162,6 +163,7 @@ const NAME_RE = /^[a-z0-9_-]{1,64}$/;
 function ScheduleForm({ schedule, onClose }: { schedule?: Schedule; onClose: () => void }) {
   const qc = useQueryClient();
   const navigate = useNavigate();
+  const toast = useToast();
   const creating = schedule === undefined;
   const [name, setName] = useState('');
   const [form, setForm] = useState(() => toForm(schedule));
@@ -171,6 +173,7 @@ function ScheduleForm({ schedule, onClose }: { schedule?: Schedule; onClose: () 
     onSuccess: async (s) => {
       await qc.invalidateQueries();
       onClose();
+      toast.show({ title: creating ? `Created schedule ${s.name}` : `Updated ${s.name}` });
       if (creating) navigate(`/schedules/${s.name}`);
     },
   });

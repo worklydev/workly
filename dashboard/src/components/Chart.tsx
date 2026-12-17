@@ -22,11 +22,14 @@ const compact = new Intl.NumberFormat(undefined, { notation: 'compact', maximumF
  */
 export function ChartFrame({
   children,
+  tooltip,
   className,
   scale,
   onMouseLeave,
 }: {
   children: ReactNode;
+  /** Floating tooltip anchored over the hovered bucket. */
+  tooltip?: ReactNode;
   className?: string;
   /** The value at the top of the plot; see `niceCeil`. */
   scale?: number;
@@ -51,12 +54,34 @@ export function ChartFrame({
         </div>
       )}
       <div
-        className={cn('relative flex h-28 items-end gap-px border-b border-border', className)}
+        className={cn('relative flex h-36 items-end gap-px border-b border-border', className)}
         style={GRIDLINES}
         onMouseLeave={onMouseLeave}
       >
         {children}
+        {tooltip}
       </div>
+    </div>
+  );
+}
+
+/**
+ * Floating tooltip anchored to a bucket column inside ChartFrame.
+ * Automatically aligns left/center/right so it never clips at the chart edges.
+ */
+export function ChartTooltip({ index, total, children }: { index: number; total: number; children: ReactNode }) {
+  const ratio = (index + 0.5) / Math.max(1, total);
+  const align = ratio < 0.2 ? 'translate-x-0' : ratio > 0.8 ? '-translate-x-full' : '-translate-x-1/2';
+  return (
+    <div
+      aria-hidden
+      className={cn(
+        'pointer-events-none absolute -top-2 z-20 -translate-y-full rounded-lg border border-input bg-popover px-3 py-2 text-xs text-popover-foreground shadow-lg shadow-black/20 transition-[left] duration-100 ease-out',
+        align,
+      )}
+      style={{ left: `${ratio * 100}%` }}
+    >
+      {children}
     </div>
   );
 }
