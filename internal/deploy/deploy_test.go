@@ -384,4 +384,41 @@ func TestPlanPrune(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "emails (12 unfinished tasks), sms (1 unfinished task)") {
 		t.Errorf("busy queues: %v", err)
 	}
+
+	// Replacing a schedule deletes the removed one before creating the new one,
+	// after updating existing schedules, so deploys stay within a schedule limit.
+	curSched := func(name, cron string) api.Schedule {
+		return api.Schedule{
+			Name: name, Cron: cron, Timezone: "UTC", Method: "POST", Url: "https://api.example.com/" + name,
+			Headers: map[string]string{}, TimeoutSeconds: 30, MaxAttempts: 3, MinBackoffSeconds: 5,
+			MaxBackoffSeconds: 300, BackoffMultiplier: 2, Overlap: "skip", Missed: "skip",
+		}
+	}
+	plan, err = parse(t, `
+version: 1
+prune: true
+workflows:
+  new-flow:
+    steps: [{name: one, url: https://api.example.com/one}]
+schedules:
+  new-job: {cron: "@daily", workflow: new-flow}
+  keep-job: {cron: "@hourly", url: https://api.example.com/keep-job}
+`).Plan(nil, workflows, []api.Schedule{curSched("keep-job", "@daily"), curSched("old-job", "@daily")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got = nil
+	for _, c := range plan.Changes {
+		got = append(got, fmt.Sprintf("%s %s %d", c.Kind, c.Name, c.Action))
+	}
+	want = []string{
+		"workflow new-flow 1",
+		"schedule keep-job 2",
+		"schedule old-job 3",
+		"schedule new-job 1",
+		"workflow old-flow 3",
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Errorf("replace schedule order:\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
 }

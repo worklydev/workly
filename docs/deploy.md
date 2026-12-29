@@ -171,7 +171,7 @@ Plan for workly.yaml on https://api.workly.run:
 - Deleting a schedule deletes its runs. Deleting a workflow keeps its runs, and those still going finish.
 - Deleting a queue deletes its tasks, so a queue the file leaves out must have nothing left to deliver. If one has tasks pending, scheduled or running, the plan fails and names it, and nothing is deployed: add it under `queues`, or let its tasks finish (or `workly queues cancel-pending NAME`). Its failed tasks are deleted with it, and the plan says how many. Workly's own queues (`_workflows`, `_callbacks`) are never deleted.
 - Since enqueueing creates a queue, every queue your app enqueues to must be in the file, or the next deploy fails while it has work and deletes it when it hasn't.
-- Deletes happen after the creates and updates: schedules first, then workflows, then queues, so nothing left points at something gone.
+- Removed schedules are deleted before new schedules are created, so replacing a schedule works even when you're at a plan's schedule limit. Workflow and queue deletes happen after the creates and updates (workflows, then queues), so nothing left points at something gone.
 
 In CI, `deploy --yes` deletes without asking, so a queue or schedule removed from the file in a pull request is gone once it merges. [Run `workly plan` on pull requests](#review-the-plan-in-pull-requests) so the deletes are part of the review.
 

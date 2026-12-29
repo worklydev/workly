@@ -55,9 +55,12 @@ type Plan struct {
 	// Changes has every declared queue, then every declared workflow, then
 	// every declared schedule, in file order, unchanged ones included. That
 	// is the order they are applied in, so a schedule's workflow exists by
-	// the time the schedule is put. With prune, the deletes follow, in the
-	// reverse order (schedules, workflows, queues), so nothing is deleted
-	// while something left on the server still points at it.
+	// the time the schedule is put. With prune, removed schedules are
+	// deleted after schedule updates and before new schedules are created
+	// (so replacing a schedule works at a schedule limit, and nothing
+	// references a schedule); workflow and queue deletes follow at the end
+	// (workflows, then queues), so nothing is deleted while something left
+	// on the server still points at it.
 	Changes []Change
 	// Undeclared lists the schedules on the server the file doesn't
 	// declare, if it has a schedules section and doesn't prune. Deploying
@@ -129,6 +132,7 @@ func (f *File) Plan(queues []api.Queue, workflows []api.Workflow, schedules []ap
 	for _, s := range schedules {
 		byName[s.Name] = s
 	}
+	var schedChanges []Change
 	for _, s := range f.Schedules {
 		c := Change{Kind: "schedule", Name: s.Name, Action: Create, Body: s.Config}
 		if cur, ok := byName[s.Name]; ok {
@@ -141,20 +145,35 @@ func (f *File) Plan(queues []api.Queue, workflows []api.Workflow, schedules []ap
 			c.Action, c.Paused = action(c.Diffs), cur.Paused
 			delete(byName, s.Name)
 		}
-		plan.Changes = append(plan.Changes, c)
+		schedChanges = append(schedChanges, c)
 	}
 	if f.HasSchedules && !f.Prune {
 		plan.Undeclared = slices.Sorted(maps.Keys(byName))
+	}
+	// Delete removed schedules before creating new ones so replacing a
+	// schedule at a plan's schedule limit doesn't briefly exceed it.
+	// Updates still run before deletes so a failing update leaves existing
+	// schedules untouched.
+	if f.Prune && f.HasSchedules && len(byName) > 0 {
+		var creates []Change
+		for _, c := range schedChanges {
+			if c.Action == Create {
+				creates = append(creates, c)
+			} else {
+				plan.Changes = append(plan.Changes, c)
+			}
+		}
+		for _, name := range slices.Sorted(maps.Keys(byName)) {
+			plan.Changes = append(plan.Changes, Change{Kind: "schedule", Name: name, Action: Delete})
+		}
+		plan.Changes = append(plan.Changes, creates...)
+	} else {
+		plan.Changes = append(plan.Changes, schedChanges...)
 	}
 	if !f.Prune {
 		return plan, nil
 	}
 
-	if f.HasSchedules {
-		for _, name := range slices.Sorted(maps.Keys(byName)) {
-			plan.Changes = append(plan.Changes, Change{Kind: "schedule", Name: name, Action: Delete})
-		}
-	}
 	if f.HasWorkflows {
 		for _, name := range slices.Sorted(maps.Keys(workflowsByName)) {
 			plan.Changes = append(plan.Changes, Change{Kind: "workflow", Name: name, Action: Delete})
