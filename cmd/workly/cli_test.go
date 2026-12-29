@@ -2,10 +2,12 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -17,6 +19,10 @@ import (
 
 // newTestServer serves the API without a dispatcher, so tasks stay put.
 func newTestServer(t *testing.T, apiKey string) string {
+	return newTestServerWith(t, apiKey, nil)
+}
+
+func newTestServerWith(t *testing.T, apiKey string, admission func(server.Store) server.Admission) string {
 	t.Helper()
 	st, err := server.OpenStore(t.Context(), "sqlite://"+filepath.Join(t.TempDir(), "workly.db"))
 	if err != nil {
@@ -29,13 +35,17 @@ func newTestServer(t *testing.T, apiKey string) string {
 	if _, err := st.EnsureWorkspace(t.Context(), server.DefaultWorkspace, "Default"); err != nil {
 		t.Fatal(err)
 	}
-	srv, err := server.New(server.Options{
+	opts := server.Options{
 		Store:             st,
 		WorkspaceResolver: server.StaticResolver(apiKey),
 		Logger:            slog.New(slog.DiscardHandler),
 		SigningSecret:     "test",
 		DisableDispatcher: true,
-	})
+	}
+	if admission != nil {
+		opts.Admission = admission(st)
+	}
+	srv, err := server.New(opts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -501,6 +511,75 @@ schedules:
 		t.Errorf("queues after prune:\n%s", out)
 	}
 	contains(t, mustRun(t, "deploy", "-f", path, "--yes"), "No changes: ")
+}
+
+type maxSchedulesAdmission struct {
+	st  server.Store
+	max int
+}
+
+func (a maxSchedulesAdmission) AdmitTasks(context.Context, server.WorkspaceID, int) error {
+	return nil
+}
+
+func (a maxSchedulesAdmission) AdmitSchedule(ctx context.Context, ws server.WorkspaceID, s server.ScheduleAdmission) error {
+	if s.Exists {
+		return nil
+	}
+	schedules, err := a.st.ListSchedules(ctx, ws)
+	if err != nil {
+		return err
+	}
+	if len(schedules) >= a.max {
+		return server.LimitError(http.StatusForbidden, "limit_exceeded", fmt.Sprintf("plan allows at most %d schedules", a.max))
+	}
+	return nil
+}
+
+func TestDeployPruneAtScheduleLimit(t *testing.T) {
+	newTestServerWith(t, "", func(st server.Store) server.Admission {
+		return maxSchedulesAdmission{st: st, max: 5}
+	})
+	path := filepath.Join(t.TempDir(), "workly.yaml")
+	write := func(src string) {
+		if err := os.WriteFile(path, []byte(src), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(`version: 1
+prune: true
+schedules:
+  s1: {cron: "@daily", url: "https://example.com/1"}
+  s2: {cron: "@daily", url: "https://example.com/2"}
+  s3: {cron: "@daily", url: "https://example.com/3"}
+  s4: {cron: "@daily", url: "https://example.com/4"}
+  s5: {cron: "@daily", url: "https://example.com/5"}
+`)
+	mustRun(t, "deploy", "-f", path, "--yes")
+
+	// Replace s5 with s6 while at the 5-schedule limit and update s1.
+	write(`version: 1
+prune: true
+schedules:
+  s1: {cron: "@hourly", url: "https://example.com/1"}
+  s2: {cron: "@daily", url: "https://example.com/2"}
+  s3: {cron: "@daily", url: "https://example.com/3"}
+  s4: {cron: "@daily", url: "https://example.com/4"}
+  s6: {cron: "@daily", url: "https://example.com/6"}
+`)
+	out := mustRun(t, "deploy", "-f", path, "--yes")
+	contains(t, out,
+		"Updated schedule s1",
+		"Deleted schedule s5",
+		"Created schedule s6",
+		"Deployed "+path+": 1 created, 1 updated, 1 deleted.")
+	if strings.Index(out, "Deleted schedule s5") > strings.Index(out, "Created schedule s6") {
+		t.Errorf("expected s5 to be deleted before s6 is created:\n%s", out)
+	}
+	ls := mustRun(t, "schedules", "ls")
+	if strings.Contains(ls, "s5") || !strings.Contains(ls, "s6") {
+		t.Errorf("schedules after replace:\n%s", ls)
+	}
 }
 
 func TestVersionFlag(t *testing.T) {
