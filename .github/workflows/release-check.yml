@@ -57,8 +57,8 @@ jobs:
       - name: Docker image
         run: |
           docker run --rm ghcr.io/worklydev/workly:latest-amd64 version
-          docker run -d --name workly -p 7337:7337 ghcr.io/worklydev/workly:latest-amd64 dev
-          timeout 30 sh -c 'until curl -sf localhost:7337/healthz; do sleep 1; done'
+          docker run -d --name workly ghcr.io/worklydev/workly:latest-amd64 dev
+          timeout 30 sh -c 'until docker exec workly workly healthcheck; do sleep 1; done'
           docker rm -f workly
 
       # The manifests against a real cluster, with the image just built.
