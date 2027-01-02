@@ -119,11 +119,19 @@ workly runs ls --schedule nightly # a schedule's runs, newest first
 workly groups ls                  # task groups with their progress
 ```
 
-Keep queues and schedules in a `workly.yaml` and deploy them with your app ([configuration as code](docs/deploy.md)):
+Keep queues, workflows and schedules in a `workly.yaml` and deploy them with your app ([configuration as code](docs/deploy.md)):
 
 ```sh
 workly plan                       # what would change
 workly deploy --yes               # create and update until the server matches the file
+```
+
+Or in GitHub Actions (downloads a SHA-256 verified binary, writes a job summary, and can post sticky PR plan comments):
+
+```yaml
+- uses: worklydev/workly@v0
+  with:
+    api-key: ${{ secrets.WORKLY_API_KEY }}
 ```
 
 Prometheus metrics are at `/metrics` (see [docs/metrics.md](docs/metrics.md)).

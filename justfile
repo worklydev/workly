@@ -33,6 +33,10 @@ test-python:
 test-typescript: sdk-typescript-deps
     cd sdks/typescript && npm test
 
+# Test the GitHub Action (unit + end-to-end against a built workly binary)
+test-action:
+    node --test packaging/github-action/action.test.mjs
+
 # Build a release locally (binaries in dist/, workly-cli wheels in dist/pypi/)
 release-snapshot:
     go run github.com/goreleaser/goreleaser/v2@latest release --snapshot --clean

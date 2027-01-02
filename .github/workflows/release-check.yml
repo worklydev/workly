@@ -6,6 +6,7 @@ on:
   pull_request:
     paths:
       - ".goreleaser.yaml"
+      - "action.yml"
       - "deploy/**"
       - "packaging/**"
       - "install.sh"
@@ -46,6 +47,12 @@ jobs:
         run: |
           WORKLY_DOWNLOAD_URL="file://$PWD/dist" WORKLY_INSTALL_DIR=/tmp/bin sh install.sh
           /tmp/bin/workly version
+
+      - name: GitHub Action against snapshot release
+        env:
+          WORKLY_DOWNLOAD_URL: file://${{ github.workspace }}/dist
+          INPUT_COMMAND: setup
+        run: node packaging/github-action/index.mjs
 
       - name: Docker image
         run: |

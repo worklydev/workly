@@ -1,0 +1,55 @@
+name: github-action
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - "action.yml"
+      - "packaging/github-action/**"
+      - "cmd/workly/deploy.go"
+      - "internal/deploy/**"
+      - ".github/workflows/github-action.yml"
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - name: Run GitHub Action unit and end-to-end tests
+        run: node --test packaging/github-action/action.test.mjs
+
+  smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Create sample workly.yaml
+        run: |
+          cat <<'EOF' > /tmp/workly-smoke.yaml
+          version: 1
+          queues:
+            emails:
+              max_concurrency: 5
+          EOF
+      - name: Validate with local action (real release download + SHA-256)
+        id: validate
+        uses: ./
+        with:
+          command: validate
+          file: /tmp/workly-smoke.yaml
+          version: latest
+      - name: Verify workly is on PATH and outputs are set
+        run: |
+          test -n "${{ steps.validate.outputs.version }}"
+          test "${{ steps.validate.outputs.exit-code }}" = "0"
+          workly version
