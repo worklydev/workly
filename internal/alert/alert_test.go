@@ -707,3 +707,41 @@ func TestNotifierCheckConcurrentWorkspaces(t *testing.T) {
 	close(releaseA)
 	<-done
 }
+
+func TestWorkspaceNameFor(t *testing.T) {
+	ctx := t.Context()
+	st, err := sqlite.Open(filepath.Join(t.TempDir(), "workly.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	if err := st.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.EnsureWorkspace(ctx, "ws_1", "Personal"); err != nil {
+		t.Fatal(err)
+	}
+
+	s := NewSender(nil, "")
+	// Without the hook, reads Workly's workspaces table.
+	if got, err := s.WorkspaceNameFor(ctx, st, "ws_1"); err != nil || got != "Personal" {
+		t.Fatalf("fallback = %q, %v; want Personal", got, err)
+	}
+	// Default workspace never prefixes alerts, even with a hook.
+	s.WorkspaceName = func(_ context.Context, ws workspace.ID) (string, error) {
+		if ws == "ws_1" {
+			return "Renamed", nil
+		}
+		return "", nil
+	}
+	if got, err := s.WorkspaceNameFor(ctx, st, workspace.Default); err != nil || got != "" {
+		t.Fatalf("default = %q, %v; want empty", got, err)
+	}
+	if got, err := s.WorkspaceNameFor(ctx, st, "ws_1"); err != nil || got != "Renamed" {
+		t.Fatalf("hook = %q, %v; want Renamed", got, err)
+	}
+	// Empty hook result falls back to the workspace ID.
+	if got, err := s.WorkspaceNameFor(ctx, st, "ws_empty"); err != nil || got != "ws_empty" {
+		t.Fatalf("empty hook = %q, %v; want ws_empty", got, err)
+	}
+}

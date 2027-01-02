@@ -181,7 +181,7 @@ func (n *Notifier) checkWorkspace(ctx context.Context, ws workspace.ID, channels
 	if len(failures) == 0 {
 		return
 	}
-	name, err := WorkspaceName(ctx, n.Store, ws)
+	name, err := n.Sender.WorkspaceNameFor(ctx, n.Store, ws)
 	if err != nil {
 		log.Warn("could not check failures for alerts", "err", err)
 		return
@@ -237,6 +237,23 @@ func WorkspaceName(ctx context.Context, st store.Store, ws workspace.ID) (string
 	return cmp.Or(w.Name, string(ws)), nil
 }
 
+// WorkspaceNameFor names the workspace in alerts, unless it's the default
+// workspace. When s.WorkspaceName is set, it is called instead of reading the
+// workspaces table.
+func (s *Sender) WorkspaceNameFor(ctx context.Context, st store.Store, ws workspace.ID) (string, error) {
+	if ws == workspace.Default {
+		return "", nil
+	}
+	if s != nil && s.WorkspaceName != nil {
+		name, err := s.WorkspaceName(ctx, ws)
+		if err != nil {
+			return "", err
+		}
+		return cmp.Or(name, string(ws)), nil
+	}
+	return WorkspaceName(ctx, st, ws)
+}
+
 // Test sends a test alert to the channel of the named workspace.
 func (s *Sender) Test(ctx context.Context, workspaceName string, c store.AlertChannel) error {
 	return s.Send(ctx, c, testMessage(workspaceName, s.Links))
@@ -279,7 +296,7 @@ func (n *Notifier) sendAutoPause(ctx context.Context, ev store.AutoPauseEvent, n
 		return
 	}
 	dbCtx, cancelDB = context.WithTimeout(ctx, sendTimeout)
-	name, err := WorkspaceName(dbCtx, n.Store, ev.Workspace)
+	name, err := n.Sender.WorkspaceNameFor(dbCtx, n.Store, ev.Workspace)
 	cancelDB()
 	if err != nil {
 		if ctx.Err() == nil {

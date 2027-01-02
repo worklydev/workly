@@ -225,6 +225,10 @@ type Options struct {
 	// Mailer, if set, sends alert emails, so workspaces can have email
 	// alert channels; SMTPMailer builds one. Slack channels need nothing.
 	Mailer Mailer
+	// WorkspaceName, if set, returns a workspace's display name for alerts,
+	// instead of reading Workly's workspaces table. Useful when workspace
+	// names live in a separate control-plane store.
+	WorkspaceName func(ctx context.Context, ws WorkspaceID) (string, error)
 	// PublicURL is where people open Workly, e.g.
 	// https://workly.example.com. Alerts link to its dashboard; without it
 	// they have no links.
@@ -301,6 +305,7 @@ func New(opts Options) (*Server, error) {
 	m := metrics.New()
 	hub := live.New(opts.Store, opts.Logger)
 	alerts := alert.NewSender(opts.Mailer, alert.Links(opts.PublicURL), opts.DeliveryDialControl)
+	alerts.WorkspaceName = opts.WorkspaceName
 	_, staticResolver := opts.WorkspaceResolver.(workspace.Static)
 	apiOpts := api.Options{
 		Store:              opts.Store,

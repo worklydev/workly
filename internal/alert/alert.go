@@ -127,6 +127,9 @@ type Sender struct {
 	// Links builds links to the dashboard; it's empty when the server
 	// doesn't know its URL.
 	Links Links
+	// WorkspaceName, if set, returns a workspace's display name for alerts,
+	// instead of reading Workly's workspaces table.
+	WorkspaceName func(ctx context.Context, ws workspace.ID) (string, error)
 }
 
 // DialControl vets an outbound webhook connection's resolved address before

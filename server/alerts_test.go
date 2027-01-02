@@ -149,3 +149,43 @@ func TestAlertChannelsPerWorkspace(t *testing.T) {
 		t.Fatalf("ws_b deletes ws_a's channel: %d", r.status)
 	}
 }
+
+func TestAlertWorkspaceNameHook(t *testing.T) {
+	st := newStore(t, true)
+	if _, err := st.EnsureWorkspace(t.Context(), "ws_1", "Personal"); err != nil {
+		t.Fatal(err)
+	}
+	mail := &mailbox{}
+	h := newServer(t, server.Options{
+		Store:             st,
+		WorkspaceResolver: byHeader{},
+		Mailer:            mail,
+		PublicURL:         "https://workly.example.com",
+		WorkspaceName: func(_ context.Context, ws server.WorkspaceID) (string, error) {
+			if ws == "ws_1" {
+				return "Acme Production", nil
+			}
+			return "", nil
+		},
+	}).Handler()
+
+	req := func(method, path, body string) response {
+		t.Helper()
+		return doBody(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			r.Header.Set("X-Workspace", "ws_1")
+			h.ServeHTTP(w, r)
+		}), method, path, "", body)
+	}
+	ch := req("POST", "/v1/alert-channels", `{"type": "email", "target": "ops@example.com"}`)
+	if ch.status != 201 {
+		t.Fatalf("add = %d %s", ch.status, ch.body)
+	}
+	id := ch.json["id"].(string)
+	if r := req("POST", "/v1/alert-channels/"+id+"/test", ""); r.status != 204 {
+		t.Fatalf("test = %d %s", r.status, r.body)
+	}
+	if len(mail.sent) != 1 || mail.sent[0].Subject != "[Acme Production] Test alert" ||
+		!strings.Contains(mail.sent[0].Text, "Acme Production") {
+		t.Fatalf("sent = %+v", mail.sent)
+	}
+}

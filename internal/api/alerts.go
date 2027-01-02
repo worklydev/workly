@@ -86,7 +86,7 @@ func (h Handlers) TestAlertChannel(ctx context.Context, req TestAlertChannelRequ
 	if err != nil {
 		return nil, err
 	}
-	name, err := alert.WorkspaceName(ctx, h.Store, ws)
+	name, err := h.Alerts.WorkspaceNameFor(ctx, h.Store, ws)
 	if err != nil {
 		return nil, err
 	}
