@@ -6,6 +6,7 @@ on:
   pull_request:
     paths:
       - ".goreleaser.yaml"
+      - "action.yml"
       - "deploy/**"
       - "packaging/**"
       - "install.sh"
@@ -47,11 +48,17 @@ jobs:
           WORKLY_DOWNLOAD_URL="file://$PWD/dist" WORKLY_INSTALL_DIR=/tmp/bin sh install.sh
           /tmp/bin/workly version
 
+      - name: GitHub Action against snapshot release
+        env:
+          WORKLY_DOWNLOAD_URL: file://${{ github.workspace }}/dist
+          INPUT_COMMAND: setup
+        run: node packaging/github-action/index.mjs
+
       - name: Docker image
         run: |
           docker run --rm ghcr.io/worklydev/workly:latest-amd64 version
-          docker run -d --name workly -p 7337:7337 ghcr.io/worklydev/workly:latest-amd64 dev
-          timeout 30 sh -c 'until curl -sf localhost:7337/healthz; do sleep 1; done'
+          docker run -d --name workly ghcr.io/worklydev/workly:latest-amd64 dev
+          timeout 30 sh -c 'until docker exec workly workly healthcheck; do sleep 1; done'
           docker rm -f workly
 
       # The manifests against a real cluster, with the image just built.

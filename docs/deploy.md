@@ -177,20 +177,19 @@ In CI, `deploy --yes` deletes without asking, so a queue or schedule removed fro
 
 ## In CI
 
-Deploy the file with your app. With GitHub Actions:
+Deploy the file with your app using the official GitHub Action (`worklydev/workly`). It downloads a SHA-256 verified binary (cached across steps on Linux, macOS and Windows), adds `workly` to `PATH`, runs the plan and deploy, and writes a Markdown summary to the job page:
 
 ```yaml
 - name: Deploy Workly configuration
-  run: |
-    curl -fsSL "https://raw.githubusercontent.com/worklydev/workly/$WORKLY_VERSION/install.sh" | sh
-    workly deploy --yes
+  uses: worklydev/workly@v0
+  with:
+    api-key: ${{ secrets.WORKLY_API_KEY }}
   env:
-    WORKLY_VERSION: v0.5.0   # pin the CLI, and bump it like any other dependency
-    WORKLY_URL: https://api.workly.run
-    WORKLY_API_KEY: ${{ secrets.WORKLY_API_KEY }}
     API_URL: https://api.example.com
     JOBS_TOKEN: ${{ secrets.JOBS_TOKEN }}
 ```
+
+`url` defaults to `WORKLY_URL` if set, otherwise `https://api.workly.run`; set `url` to point at a self-hosted server. Pin to a major tag (`@v0`), an exact release (`@v0.5.2`, which installs the matching CLI version), or a commit SHA.
 
 Run it once the app it calls is live: a new schedule or workflow step can be delivered as soon as it's deployed, and if its endpoint isn't out yet, those deliveries fail and retry. A step after your app's deploy step in the same job does this. If your host deploys on its own and reports the deployment to GitHub, as Vercel does, run it on the `deployment_status` event once the production deployment has succeeded:
 
@@ -201,29 +200,23 @@ jobs:
   workly:
     if: github.event.deployment_status.state == 'success' && github.event.deployment.environment == 'Production'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4   # the deployed commit
+      - uses: actions/checkout@v5   # the deployed commit
       - name: Deploy Workly configuration
-        run: |
-          curl -fsSL "https://raw.githubusercontent.com/worklydev/workly/$WORKLY_VERSION/install.sh" | sh
-          workly deploy --yes
-        env:
-          WORKLY_VERSION: v0.5.0
-          WORKLY_URL: https://api.workly.run
-          WORKLY_API_KEY: ${{ secrets.WORKLY_API_KEY }}
+        uses: worklydev/workly@v0
+        with:
+          api-key: ${{ secrets.WORKLY_API_KEY }}
 ```
 
 The environment's name is whatever your host calls it (Vercel's is `Production`).
 
 GitHub starts this workflow for every status the host reports. Railway, for example, reports `in_progress` and then `success`, so each deploy starts two runs: the first shows as skipped, and the one for `success` deploys.
 
-In a Python project, `workly-cli==0.5.0` in your dev or CI requirements installs the same pinned binary with `pip` (it's what `workly[cli]` pulls in).
-
-Run `workly validate` in pull requests to catch mistakes before they merge. It needs no server or API key, only the environment variables the file uses.
-
 ### Review the plan in pull requests
 
-`workly plan` shows what merging would change. `--format markdown` writes it for a pull request comment or the job's summary page, with deletes called out at the top, and `--detailed-exitcode` exits 0 when nothing would change, 2 when something would, and 3 when that includes deletes (errors exit 1, as always). With GitHub Actions:
+With `command: plan`, the action runs `workly plan --format markdown --detailed-exitcode`, writes the plan to the job summary, and optionally posts or updates a single sticky comment on the pull request (`comment: changes` only comments when there are changes, and updates an existing comment back to "No changes" if they are reverted):
 
 ```yaml
 on: pull_request
@@ -231,28 +224,52 @@ on: pull_request
 jobs:
   workly-plan:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Plan Workly configuration
-        run: |
-          curl -fsSL "https://raw.githubusercontent.com/worklydev/workly/$WORKLY_VERSION/install.sh" | sh
-          code=0
-          workly plan --format markdown --detailed-exitcode >> "$GITHUB_STEP_SUMMARY" || code=$?
-          # 0: no changes, 2: changes, 3: changes that delete something.
-          if [ "$code" = 3 ]; then
-            echo "::warning::This pull request deletes queues, workflows or schedules on merge. See the plan in the job summary."
-          elif [ "$code" != 0 ] && [ "$code" != 2 ]; then
-            exit "$code"
-          fi
+        uses: worklydev/workly@v0
+        with:
+          command: plan
+          api-key: ${{ secrets.WORKLY_API_KEY }}
+          comment: changes
+          # fail-on-deletes: true   # uncomment to block PRs that delete queues, workflows or schedules
         env:
-          WORKLY_VERSION: v0.5.0
-          WORKLY_URL: https://api.workly.run
-          WORKLY_API_KEY: ${{ secrets.WORKLY_API_KEY }}
+          API_URL: https://api.example.com
+          JOBS_TOKEN: ${{ secrets.JOBS_TOKEN }}
 ```
 
-To make a pull request that deletes something wait for a closer look, fail the step on 3 instead (`exit 1`) and make the check required.
+Set `fail-on-deletes: true` to fail the check when a plan includes deletes (on `deploy`, this stops before applying any change). For fork pull requests without secrets, run `command: validate` instead: it checks `workly.yaml` offline without contacting the server.
 
-For environments that differ by more than a few values, keep a file per environment and pick one with `--file`:
+### GitHub Action inputs and outputs
+
+| Input | Default | Purpose |
+|---|---|---|
+| `command` | `deploy` | `deploy`, `plan`, `validate`, or `setup` (installs `workly` onto `PATH` for later steps). |
+| `file` | `workly.yaml` | Path to the config file, relative to `working-directory`. |
+| `working-directory` | `.` | Directory in which to run `workly`. |
+| `url` | `https://api.workly.run` | Workly server URL (`WORKLY_URL` takes precedence over the default). |
+| `api-key` | | Workly API key (defaults to `WORKLY_API_KEY`). Not needed for `validate` or `setup`. |
+| `version` | action tag / `latest` | Explicit CLI release to install (e.g. `v0.5.2` or `latest`). |
+| `fail-on-deletes` | `false` | Fail when the plan includes deletes (`prune: true`). |
+| `summary` | `true` | Write the Markdown plan or result to `$GITHUB_STEP_SUMMARY`. |
+| `comment` | `false` | Sticky PR comment mode for `plan`: `false`, `true`, `changes`, or `deletes`. |
+| `github-token` | `github.token` | Token used for PR comments. |
+
+Outputs: `version` (installed CLI version), `changed` (`true`/`false`), `has-deletes` (`true`/`false`), `exit-code` (`0` no changes, `2` changes, `3` changes with deletes), and `plan` (Markdown plan).
+
+### Other CI systems
+
+Outside GitHub Actions, install the pinned binary directly with `install.sh` (or `pip install workly-cli==0.5.1` in a Python project) and run `workly deploy --yes`:
+
+```sh
+WORKLY_VERSION=v0.5.1 curl -fsSL "https://raw.githubusercontent.com/worklydev/workly/v0.5.1/install.sh" | sh
+workly deploy --yes
+```
+
+For environments that differ by more than a few values, keep a file per environment and pick one with `--file` (or the action's `file` input):
 
 ```sh
 workly deploy --file workly.staging.yaml --yes

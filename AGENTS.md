@@ -23,6 +23,7 @@ just generate   # regenerate internal/api/gen.go from api/openapi.yaml
 just lint       # gofmt + go vet + Prettier, type-check and lint for the dashboard and TypeScript SDK + docs site check + Python SDK ruff and pyright
 just test-python  # Python SDK tests, including against a server built from this checkout
 just test-typescript  # TypeScript SDK tests, likewise
+just test-action  # GitHub Action unit and end-to-end tests
 just dashboard-dev  # dashboard with hot reload on :5173 (run `just dev` alongside)
 just docs       # docs site with hot reload on :4321
 just build      # binary with the dashboard embedded
@@ -54,6 +55,7 @@ Run `just test-all` before considering a change to `internal/store` done.
 - `sdks/python/`: the Python SDK (`workly` on PyPI; uv, ruff, pyright strict). Hand-written and thin: sync and async clients share request building in `_requests.py`, and the only dependency is httpx. Its integration tests run against `workly dev` built from the same commit.
 - `sdks/typescript/`: the TypeScript SDK (`@worklydev/sdk` on npm). No dependencies: `fetch` and Web Crypto only, so it runs on Node 22+, Bun, Deno and edge runtimes. Field names are camelCase, converted to and from the API's snake_case in `util.ts` (`fromAPI`, `toAPI`), except inside values that are the caller's own data: payloads, headers and per-queue counts. A new map-typed field in the spec (keys that are data, not names) goes in `verbatim` there. Timestamps stay RFC 3339 strings. Tests use `node:test` on the `.ts` sources directly; integration tests run against `workly dev` built from the same commit.
 - `packaging/pypi/`: turns goreleaser's binaries into `workly-cli` platform wheels (stdlib-only `build_wheels.py`). `pip install "workly[cli]"` installs them; the SDK itself stays pure Python.
+- `action.yml`, `packaging/github-action/`: the official GitHub Action (`worklydev/workly@v0`, Node 24 ESM with zero npm dependencies). Installs a SHA-256 verified `workly` binary (Linux, macOS, Windows), caches it, adds it to `PATH`, and runs `deploy`, `plan`, `validate`, or `setup` with job summaries, outputs, `fail-on-deletes`, and optional sticky PR comments. `release.yml` keeps the floating major tag (`v0`, `v1`, ...) pointed at each stable release.
 - `.goreleaser.yaml`, `install.sh`: release builds and the `curl | sh` installer.
 - `deploy/kubernetes/`: example manifests (Deployment, Service, PDB), checked on a kind cluster by `release-check.yml`. A Helm chart is a later idea.
 - `deploy/docker/`: the image's Dockerfile (distroless, non-root). It copies a prebuilt binary rather than compiling, so goreleaser and `just docker` build it from the same binaries as everything else.

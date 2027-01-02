@@ -1,0 +1,65 @@
+name: Workly Deploy
+description: Validate, plan, and deploy Workly queues, workflows, and schedules from workly.yaml.
+author: Workly
+
+branding:
+  icon: layers
+  color: orange
+
+inputs:
+  command:
+    description: "Command to run: 'deploy' (default), 'plan', 'validate', or 'setup' (install CLI only)."
+    required: false
+    default: deploy
+  file:
+    description: Path to the Workly configuration file (relative to working-directory).
+    required: false
+    default: workly.yaml
+  working-directory:
+    description: Working directory in which to run workly.
+    required: false
+    default: "."
+  url:
+    description: "Workly server URL. Defaults to WORKLY_URL if set, otherwise https://api.workly.run."
+    required: false
+    default: ""
+  api-key:
+    description: Workly API key (defaults to WORKLY_API_KEY env var). Not needed for validate or setup.
+    required: false
+    default: ""
+  version:
+    description: "Workly CLI release version to install (e.g. 'v0.5.1' or 'latest'). Defaults to matching the action's release tag."
+    required: false
+    default: ""
+  fail-on-deletes:
+    description: "Fail the step if the plan includes any deletes (prune: true). Applies to both 'plan' and 'deploy'."
+    required: false
+    default: "false"
+  summary:
+    description: Write the result or Markdown plan to the GitHub Actions job summary.
+    required: false
+    default: "true"
+  comment:
+    description: "Post or update a sticky pull request comment with the plan: 'false' (default), 'true', 'changes', or 'deletes'. Requires pull-requests: write."
+    required: false
+    default: "false"
+  github-token:
+    description: GitHub token used to post pull request comments and resolve release metadata.
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  version:
+    description: Installed Workly CLI version (e.g. v0.5.1).
+  changed:
+    description: "'true' if the plan has creates, updates, or deletes; 'false' otherwise."
+  has-deletes:
+    description: "'true' if the plan includes deletes; 'false' otherwise."
+  exit-code:
+    description: "Detailed exit code from plan (0: no changes, 2: changes, 3: changes with deletes), or 0 for validate/setup."
+  plan:
+    description: Markdown plan output (for plan and deploy).
+
+runs:
+  using: node24
+  main: packaging/github-action/index.mjs

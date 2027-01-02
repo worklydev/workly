@@ -5,7 +5,7 @@ name: release
 
 on:
   push:
-    tags: ["v*"]
+    tags: ["v*.*.*"]
 
 jobs:
   github:
@@ -39,6 +39,17 @@ jobs:
           args: release --clean
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Update floating major tag for GitHub Action
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          if echo "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            major="$(echo "$tag" | cut -d. -f1)"
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -fa "$major" -m "Release $tag"
+            git push origin "refs/tags/$major" --force
+          fi
 
       - name: Build workly-cli wheels
         run: python3 packaging/pypi/build_wheels.py
